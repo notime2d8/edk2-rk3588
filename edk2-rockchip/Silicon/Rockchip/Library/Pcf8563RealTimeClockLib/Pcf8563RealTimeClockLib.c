@@ -7,6 +7,7 @@
 **/
 
 #include <PiDxe.h>
+#include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
 #include <Library/IoLib.h>
 #include <Library/RealTimeClockLib.h>
@@ -14,6 +15,7 @@
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiLib.h>
 #include <Library/UefiRuntimeLib.h>
+#include <Library/UefiRuntimeServicesTableLib.h>
 #include <Protocol/I2cMaster.h>
 
 #define SLAVE_ADDRESS            (FixedPcdGet8 (PcdI2cSlaveAddress))
@@ -66,6 +68,70 @@ typedef struct {
 
 typedef EFI_I2C_REQUEST_PACKET RTC_SET_I2C_REQUEST;
 
+//
+// What came of the OS's attempts to set the clock, for a clock that does not
+// keep them: a variable of the clock driver's GUID that the OS can read. It is
+// created at boot and replaced by each SetTime() after ExitBootServices, also
+// by one the clock driver refuses before it reaches this library.
+//
+#define RTC_SET_RECORD_NAME        L"RtcSetRecord"
+#define RTC_SET_RECORD_ATTRIBUTES  (EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS)
+#define RTC_SET_ATTEMPTS           3
+
+#pragma pack(1)
+typedef struct {
+  UINT32          Requests;     // SetTime() calls after ExitBootServices
+  UINT32          Result;       // what the last one returned, error bit in bit 31
+  EFI_TIME        Given;        // and the time it was given, as it came
+  UINT32          Calls;        // those that reached this library
+  UINT32          WriteStatus;  // the last write, error bit in bit 31
+  UINT32          ReadStatus;   // the read back after it
+  UINT8           Attempts;     // writes the last call needed
+  RTC_DATETIME    Written;
+  RTC_DATETIME    ReadBack;
+} RTC_SET_RECORD;
+#pragma pack()
+
+STATIC RTC_SET_RECORD  mSetRecord;
+STATIC EFI_SET_TIME    mDriverSetTime;
+
+#define RTC_STATUS32(Status)  ((UINT32)((Status) & 0x7FFFFFFF) | (EFI_ERROR (Status) ? BIT31 : 0))
+
+/**
+  Read the seven time registers.
+**/
+STATIC
+EFI_STATUS
+RtcReadDateTime (
+  OUT RTC_DATETIME  *DateTime
+  )
+{
+  RTC_GET_I2C_REQUEST  Op;
+  EFI_STATUS           Status;
+  UINT8                Reg;
+
+  Reg = PCF8563_DATA_REG_OFFSET;
+
+  Op.OperationCount = 2;
+
+  Op.SetAddressOp.Flags         = 0;
+  Op.SetAddressOp.LengthInBytes = 1;
+  Op.SetAddressOp.Buffer        = &Reg;
+
+  Op.GetDateTimeOp.Flags         = I2C_FLAG_READ;
+  Op.GetDateTimeOp.LengthInBytes = sizeof (RTC_DATETIME);
+  Op.GetDateTimeOp.Buffer        = (VOID *)DateTime;
+
+  Status = mI2cMaster->StartRequest (
+                         mI2cMaster,
+                         SLAVE_ADDRESS,
+                         (VOID *)&Op,
+                         NULL,
+                         NULL
+                         );
+  return Status;
+}
+
 /**
   Returns the current time and date information, and the time-keeping
   capabilities of the hardware platform.
@@ -88,10 +154,8 @@ LibGetTime (
   OUT EFI_TIME_CAPABILITIES  *Capabilities
   )
 {
-  RTC_GET_I2C_REQUEST  Op;
-  RTC_DATETIME         DateTime;
-  EFI_STATUS           Status;
-  UINT8                Reg;
+  RTC_DATETIME  DateTime;
+  EFI_STATUS    Status;
 
   if (Time == NULL) {
     return EFI_INVALID_PARAMETER;
@@ -101,25 +165,7 @@ LibGetTime (
     return EFI_DEVICE_ERROR;
   }
 
-  Reg = PCF8563_DATA_REG_OFFSET;
-
-  Op.OperationCount = 2;
-
-  Op.SetAddressOp.Flags         = 0;
-  Op.SetAddressOp.LengthInBytes = 1;
-  Op.SetAddressOp.Buffer        = &Reg;
-
-  Op.GetDateTimeOp.Flags         = I2C_FLAG_READ;
-  Op.GetDateTimeOp.LengthInBytes = sizeof (RTC_DATETIME);
-  Op.GetDateTimeOp.Buffer        = (VOID *)&DateTime;
-
-  Status = mI2cMaster->StartRequest (
-                         mI2cMaster,
-                         SLAVE_ADDRESS,
-                         (VOID *)&Op,
-                         NULL,
-                         NULL
-                         );
+  Status = RtcReadDateTime (&DateTime);
   if (EFI_ERROR (Status)) {
     return EFI_DEVICE_ERROR;
   }
@@ -171,7 +217,11 @@ LibSetTime (
 {
   RTC_SET_I2C_REQUEST      Op;
   RTC_SET_DATETIME_PACKET  Packet;
+  RTC_DATETIME             ReadBack;
   EFI_STATUS               Status;
+  EFI_STATUS               ReadStatus;
+  UINTN                    Attempt;
+  BOOLEAN                  Landed;
 
   if (mI2cMaster == NULL) {
     return EFI_DEVICE_ERROR;
@@ -199,14 +249,45 @@ LibSetTime (
   Op.Operation[0].LengthInBytes = sizeof (RTC_SET_DATETIME_PACKET);
   Op.Operation[0].Buffer        = (VOID *)&Packet;
 
-  Status = mI2cMaster->StartRequest (
-                         mI2cMaster,
-                         SLAVE_ADDRESS,
-                         (VOID *)&Op,
-                         NULL,
-                         NULL
-                         );
-  if (EFI_ERROR (Status)) {
+  //
+  // Read the time back: a write that did not land is repeated, and reported.
+  // The seconds may have moved on by one, so only the rest is compared, and
+  // not at second 59, when all of it may have.
+  //
+  for (Attempt = 1; Attempt <= RTC_SET_ATTEMPTS; Attempt++) {
+    Status = mI2cMaster->StartRequest (
+                           mI2cMaster,
+                           SLAVE_ADDRESS,
+                           (VOID *)&Op,
+                           NULL,
+                           NULL
+                           );
+    ZeroMem (&ReadBack, sizeof (ReadBack));
+    ReadStatus = RtcReadDateTime (&ReadBack);
+    Landed     = !EFI_ERROR (Status) && !EFI_ERROR (ReadStatus) &&
+                 ((ReadBack.VL_seconds & PCF8563_CLOCK_INVALID) == 0) &&
+                 ((Packet.DateTime.VL_seconds == 0x59) ||
+                  (((ReadBack.Minutes & PCF8563_MINUTES_MASK) == Packet.DateTime.Minutes) &&
+                   ((ReadBack.Hours & PCF8563_HOURS_MASK) == Packet.DateTime.Hours) &&
+                   ((ReadBack.Days & PCF8563_DAYS_MASK) == Packet.DateTime.Days) &&
+                   ((ReadBack.Century_months & PCF8563_MONTHS_MASK) ==
+                    (Packet.DateTime.Century_months & PCF8563_MONTHS_MASK)) &&
+                   (ReadBack.Years == Packet.DateTime.Years)));
+    if (Landed) {
+      break;
+    }
+  }
+
+  if (EfiAtRuntime ()) {
+    mSetRecord.Calls++;
+    mSetRecord.WriteStatus = RTC_STATUS32 (Status);
+    mSetRecord.ReadStatus  = RTC_STATUS32 (ReadStatus);
+    mSetRecord.Attempts    = (UINT8)MIN (Attempt, RTC_SET_ATTEMPTS);
+    CopyMem (&mSetRecord.Written, &Packet.DateTime, sizeof (Packet.DateTime));
+    CopyMem (&mSetRecord.ReadBack, &ReadBack, sizeof (ReadBack));
+  }
+
+  if (!Landed) {
     return EFI_DEVICE_ERROR;
   }
 
@@ -377,6 +458,76 @@ VirtualNotifyEvent (
   )
 {
   EfiConvertPointer (0x0, (VOID **)&mI2cMaster);
+  if (mDriverSetTime != NULL) {
+    EfiConvertPointer (0x0, (VOID **)&mDriverSetTime);
+  }
+}
+
+/**
+  gRT->SetTime: the clock driver's, and a record of the OS's calls.
+**/
+STATIC
+EFI_STATUS
+EFIAPI
+RecordedSetTime (
+  IN EFI_TIME  *Time
+  )
+{
+  EFI_STATUS  Status;
+
+  if (!EfiAtRuntime ()) {
+    return mDriverSetTime (Time);
+  }
+
+  mSetRecord.Requests++;
+  ZeroMem (&mSetRecord.Given, sizeof (mSetRecord.Given));
+  if (Time != NULL) {
+    CopyMem (&mSetRecord.Given, Time, sizeof (mSetRecord.Given));
+  }
+
+  Status            = mDriverSetTime (Time);
+  mSetRecord.Result = RTC_STATUS32 (Status);
+  EfiSetVariable (RTC_SET_RECORD_NAME, &gEfiCallerIdGuid, RTC_SET_RECORD_ATTRIBUTES, sizeof (mSetRecord), &mSetRecord);
+
+  return Status;
+}
+
+/**
+  Before the OS loader: variables can be written, and the clock driver has
+  installed its SetTime().
+**/
+STATIC
+VOID
+EFIAPI
+ReadyToBootEvent (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       Size;
+
+  gBS->CloseEvent (Event);
+
+  //
+  // The record's first version, so that one without requests says the OS made
+  // none. A record of the boot before is left for the OS to read.
+  //
+  Size   = sizeof (mSetRecord);
+  Status = EfiGetVariable (RTC_SET_RECORD_NAME, &gEfiCallerIdGuid, NULL, &Size, &mSetRecord);
+  if (EFI_ERROR (Status) || (Size != sizeof (mSetRecord))) {
+    if (!EFI_ERROR (Status) || (Status == EFI_BUFFER_TOO_SMALL)) {
+      EfiSetVariable (RTC_SET_RECORD_NAME, &gEfiCallerIdGuid, 0, 0, NULL);
+    }
+
+    ZeroMem (&mSetRecord, sizeof (mSetRecord));
+    EfiSetVariable (RTC_SET_RECORD_NAME, &gEfiCallerIdGuid, RTC_SET_RECORD_ATTRIBUTES, sizeof (mSetRecord), &mSetRecord);
+  }
+
+  mDriverSetTime = gRT->SetTime;
+  gRT->SetTime   = RecordedSetTime;
+  gRT->Hdr.CRC32 = 0;
+  gBS->CalculateCrc32 (gRT, gRT->Hdr.HeaderSize, &gRT->Hdr.CRC32);
 }
 
 /**
@@ -397,6 +548,7 @@ LibRtcInitialize (
 {
   EFI_STATUS  Status;
   UINTN       BufferSize;
+  EFI_EVENT   ReadyToBoot;
 
   //
   // Find the handle that marks the controller
@@ -424,6 +576,9 @@ LibRtcInitialize (
     NULL,
     &mI2cMasterEventRegistration
     );
+
+  Status = EfiCreateEventReadyToBootEx (TPL_CALLBACK, ReadyToBootEvent, NULL, &ReadyToBoot);
+  ASSERT_EFI_ERROR (Status);
 
   //
   // Register for the virtual address change event
