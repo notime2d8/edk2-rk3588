@@ -57,9 +57,12 @@
  *  Rates: the parent is GPLL or CPLL (never the audio or NPU PLLs, which
  *  other drivers retune), the divider the smallest that does not exceed the
  *  rate mainline assigns, from the PLL rates read back.  With GPLL 1188 MHz
- *  and CPLL 1500 MHz: aclk 750, core 594, cabac 594, hevc_cabac 750 MHz
- *  (mainline's 1000 MHz comes from clk_1000m_src, which is not ours to
- *  depend on).  hclk roots and aclk_vdpu_root keep their muxes: mainline
+ *  and CPLL 1500 MHz: aclk 750, core 594, cabac 594 MHz.  hevc_cabac runs
+ *  from clk_1000m_src as in mainline: CPLL / 1.5 = 1000 MHz (a half divider,
+ *  CLKSEL_CON(7) [6:5] mux gpll cpll npll v0pll, [4:0] n, rate = parent * 2 /
+ *  (2n + 3), gate CLKGATE_CON(0) bit 14).  The two hevc_cabac clocks are its
+ *  only users in clk-rk3588.c, so it is ours to set.  Without a CPLL that
+ *  gives just that rate it stays at GPLL or CPLL / n (750 MHz).  hclk roots and aclk_vdpu_root keep their muxes: mainline
  *  does not assign them.
  *
  *  Core 1 is powered too, for the dual-core stage; core 0 failing stops
@@ -125,6 +128,12 @@
 
 #define MUX_GPLL  0
 #define MUX_CPLL  1
+
+/* clk_1000m_src, and its place among the hevc_cabac parents */
+#define CLK_1000M_SEL_MASK  0x7FU
+#define CLK_1000M_CPLL_1P5  (1U << 5)        /* cpll, n = 0: / 1.5 */
+#define CLK_1000M_GATE      BIT14            /* CLKGATE_CON(0), 1 = off */
+#define HEVC_MUX_1000M      3
 
 #define ACLK_HZ     800000000U
 #define CORE_HZ     600000000U
@@ -276,6 +285,7 @@ VdecSetClocks (
   UINT32  Core;
   UINT32  Cabac;
   UINT32  Hevc;
+  UINT32  Src;
   UINT32  V89, V90, V91, V93, V94;
 
   Gpll = HAL_CRU_ClkGetFreq (PLL_GPLL);
@@ -294,6 +304,17 @@ VdecSetClocks (
   /* clk_rkvdec0_hevc_ca [12:11] mux [10:6] div; clk_rkvdec1_hevc_ca
    * [6:5] mux [4:0] div */
   Hevc = VdecPick (Gpll, Cpll, HEVC_CA_HZ, &Mux, &Div);
+  Src  = (UINT32)(((UINT64)Cpll * 2) / 3);
+  if ((Src > Hevc) && (Src <= HEVC_CA_HZ)) {
+    /* The clocks it feeds are not in use yet: the source first, then they. */
+    MmioWrite32 (CRU_CLKSEL (7), (CLK_1000M_SEL_MASK << 16) | CLK_1000M_CPLL_1P5);
+    MmioWrite32 (CRU_GATE (0), CLK_1000M_GATE << 16);
+    MicroSecondDelay (1);
+    Hevc = Src;
+    Mux  = HEVC_MUX_1000M;
+    Div  = 0;
+  }
+
   V90 |= (Mux << 11) | (Div << 6);
   V94  = (Mux << 5) | Div;
 

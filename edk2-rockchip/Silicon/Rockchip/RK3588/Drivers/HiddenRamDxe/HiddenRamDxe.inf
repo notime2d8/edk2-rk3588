@@ -1,0 +1,57 @@
+#/** @file
+#
+#  The 256 MB of RAM that 0xF0000000 - 0xFFFFFFFF holds back from the CPU.
+#
+#  Copyright (c) 2026, Notime2d8
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+#
+#**/
+
+[Defines]
+  INF_VERSION                    = 0x00010019
+  BASE_NAME                      = HiddenRamDxe
+  FILE_GUID                      = 7a0c1f52-93d4-4c0e-8f6b-2d5e61b7a934
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = HiddenRamInitialize
+
+[Sources]
+  HiddenRamDxe.c
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  Silicon/Rockchip/RockchipPkg.dec
+  Silicon/Rockchip/RK3588/RK3588.dec
+
+[LibraryClasses]
+  ArmSmcLib
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  DxeServicesTableLib
+  PcdLib
+  RkAtagsLib
+  SdramLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiRuntimeServicesTableLib
+
+[Pcd]
+  gRockchipTokenSpaceGuid.PcdNvStoreSaves
+
+[Guids]
+  gEfiEndOfDxeEventGroupGuid
+  gEfiEventAfterReadyToBootGuid
+  gRockchipTokenSpaceGuid
+
+[Protocols]
+  gEfiCpuArchProtocolGuid
+
+[Depex]
+  TRUE

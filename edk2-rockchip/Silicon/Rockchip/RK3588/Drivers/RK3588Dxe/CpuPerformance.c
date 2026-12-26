@@ -591,7 +591,7 @@ SetupCpuDvfsVariables (
 
   Size   = sizeof (Var8);
   Status = gRT->GetVariable (
-                  L"AcpiCpuDvfs",
+                  L"AcpiCpuDvfsOn",
                   &gRK3588DxeFormSetGuid,
                   NULL,
                   &Size,
@@ -599,6 +599,39 @@ SetupCpuDvfsVariables (
                   );
   if (EFI_ERROR (Status) || (Var8 > 1)) {
     Status = PcdSet8S (PcdAcpiCpuDvfs, FixedPcdGet8 (PcdAcpiCpuDvfsDefault));
+    ASSERT_EFI_ERROR (Status);
+  }
+}
+
+//
+// "Modern Standby (sleep)" (PcdAcpiS0LowPowerIdle) and "CPU Idle States"
+// (PcdAcpiCpuIdleStates), read by AcpiPlatformDxe.
+//
+VOID
+EFIAPI
+SetupSleepVariables (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       Size;
+  UINT8       Var8;
+
+  if (!FixedPcdGetBool (PcdAcpiSleepSupported)) {
+    return;
+  }
+
+  Size   = sizeof (Var8);
+  Status = gRT->GetVariable (L"AcpiS0Idle", &gRK3588DxeFormSetGuid, NULL, &Size, &Var8);
+  if (EFI_ERROR (Status) || (Var8 > 1)) {
+    Status = PcdSet8S (PcdAcpiS0LowPowerIdle, FixedPcdGet8 (PcdAcpiS0LowPowerIdleDefault));
+    ASSERT_EFI_ERROR (Status);
+  }
+
+  Size   = sizeof (Var8);
+  Status = gRT->GetVariable (L"AcpiCpuIdle", &gRK3588DxeFormSetGuid, NULL, &Size, &Var8);
+  if (EFI_ERROR (Status) || (Var8 > 1)) {
+    Status = PcdSet8S (PcdAcpiCpuIdleStates, FixedPcdGet8 (PcdAcpiCpuIdleStatesDefault));
     ASSERT_EFI_ERROR (Status);
   }
 }

@@ -23,6 +23,7 @@
   PciExpress30.c
   ConfigTable.c
   FanControl.c
+  HeaderGpio.c
   UsbDpPhy.c
   DebugSerialPort.c
   Display.c
@@ -30,7 +31,9 @@
   HdmiRx.c
   Npu.c
   Vdec.c
+  Venc.c
   Tsadc.c
+  PowerOffWait.c
   UsbDebugMonitor.c
 
 [Packages]
@@ -62,6 +65,9 @@
   PcdLib
   RockchipPlatformLib
   TimerLib
+  SaradcLib
+  ArmSmcLib
+  OtpLib
 
 [Protocols]
   gEfiVariableWriteArchProtocolGuid               ## CONSUMES
@@ -144,6 +150,8 @@
   gRK3588TokenSpaceGuid.PcdUsbcDp
 
   gRK3588TokenSpaceGuid.PcdI2S0Supported
+  gRK3588TokenSpaceGuid.PcdHdmiAudioPreset
+  gRK3588TokenSpaceGuid.PcdDp0AudioSupported
   gRK3588TokenSpaceGuid.PcdI2S1Supported
 
   gRK3588TokenSpaceGuid.PcdGpuPowerOnAtBoot
@@ -156,9 +164,38 @@
   gRK3588TokenSpaceGuid.PcdAcpiVdecSupported
   gRK3588TokenSpaceGuid.PcdAcpiVdecDefault
   gRK3588TokenSpaceGuid.PcdAcpiVdec
+  gRK3588TokenSpaceGuid.PcdAcpiVencSupported
+  gRK3588TokenSpaceGuid.PcdAcpiVencDefault
+  gRK3588TokenSpaceGuid.PcdAcpiVenc
   gRK3588TokenSpaceGuid.PcdAcpiCpuDvfsSupported
   gRK3588TokenSpaceGuid.PcdAcpiCpuDvfsDefault
   gRK3588TokenSpaceGuid.PcdAcpiCpuDvfs
+  gRK3588TokenSpaceGuid.PcdAcpiSleepSupported
+  gRK3588TokenSpaceGuid.PcdAcpiS0LowPowerIdleDefault
+  gRK3588TokenSpaceGuid.PcdAcpiS0LowPowerIdle
+  gRK3588TokenSpaceGuid.PcdAcpiCpuIdleStatesDefault
+  gRK3588TokenSpaceGuid.PcdAcpiCpuIdleStates
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderGpioSupported
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderGpioDefault
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderGpio
+  gRK3588TokenSpaceGuid.PcdHeaderGpioPins
+  gRK3588TokenSpaceGuid.PcdHeaderGpioFanPin
+  gRK3588TokenSpaceGuid.PcdHeaderI2cPairs
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderI2c1
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderI2c2
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderI2c1Default
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderI2c2Default
+  gRK3588TokenSpaceGuid.PcdHeaderUartPins
+  gRK3588TokenSpaceGuid.PcdHeaderUart
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderUart
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderUartDefault
+  gRK3588TokenSpaceGuid.PcdHeaderSpiPins
+  gRK3588TokenSpaceGuid.PcdHeaderSpi
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderSpi
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderSpiDefault
+  gRK3588TokenSpaceGuid.PcdHeaderPwmPins
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderPwm
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderPwmDefault
 
   gRK3588TokenSpaceGuid.PcdDisplayConnectors
   gRK3588TokenSpaceGuid.PcdDisplayConnectorsMask
