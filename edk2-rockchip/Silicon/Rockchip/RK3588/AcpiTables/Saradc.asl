@@ -14,6 +14,7 @@
  *    BOARD_SARADC_KEYS_HID_USAGE     optional: HID usage per button,
  *                                    page << 16 | id (0 = from the code)
  *    BOARD_SARADC_VREF_UV            optional, 1800000
+ *    BOARD_SARADC_POLL_MS            optional, 100
  *
  *  The _DSD names are the ones of edk2-rk3576 Saradc.asl and the driver's
  *  README.
@@ -39,6 +40,9 @@
 #ifndef BOARD_SARADC_VREF_UV
 #define BOARD_SARADC_VREF_UV          1800000
 #endif
+#ifndef BOARD_SARADC_POLL_MS
+#define BOARD_SARADC_POLL_MS          100     // 20 to 2000; a key needs two polls
+#endif
 
   Device (ADC0) {
     Name (_HID, "RKCP0ADC")
@@ -54,7 +58,7 @@
       ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),
       Package () {
         Package () { "rockchip,vref-microvolt", BOARD_SARADC_VREF_UV },
-        Package () { "rockchip,poll-interval-ms", 100 },
+        Package () { "rockchip,poll-interval-ms", BOARD_SARADC_POLL_MS },
 #ifdef BOARD_SARADC_KEYS_CHANNEL
         Package () { "rockchip,adc-keys-channel", BOARD_SARADC_KEYS_CHANNEL },
         Package () { "rockchip,adc-keys-keyup-microvolt", BOARD_SARADC_KEYS_KEYUP_UV },

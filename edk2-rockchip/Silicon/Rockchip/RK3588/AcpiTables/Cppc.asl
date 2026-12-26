@@ -467,10 +467,46 @@ DefinitionBlock ("Cppc.aml", "SSDT", 2, "RKCP  ", "RKCPPC  ", 1)
     // TZCH: BL31's poll timer ticks (diagnostics page 0x54), modulo 10000;
     // TZCI: commands the poll found (0x58).
     //
-    OperationRegion (CPD2, SystemMemory, 0x0010D054, 0x08)
+    OperationRegion (CPD2, SystemMemory, 0x0010D054, 0x14)
     Field (CPD2, DWordAcc, NoLock, Preserve) {
       DTCK, 32,
       DPOL, 32,
+      DMAX, 32,
+      DSTP, 32,
+      DACK, 32,
+    }
+
+    ThermalZone (TZCM) {
+      Name (_STR, Unicode ("CPPC diagnostic: longest command, us"))
+      Name (_TZP, 50)
+      Method (_TMP, 0, Serialized) {
+        If (DMAG != 0x47445043) { Return (2732) }
+        Return (2732 + (DMAX % 10000))
+      }
+    }
+
+    // poll timer given up (thousands) and status clears tried again
+    ThermalZone (TZCN) {
+      Name (_STR, Unicode ("CPPC diagnostic: poll stops*1000+clear retries"))
+      Name (_TZP, 50)
+      Method (_TMP, 0, Serialized) {
+        If (DMAG != 0x47445043) { Return (2732) }
+        Return (2732 + ((DSTP % 10) * 1000) + (DACK % 1000))
+      }
+    }
+
+    OperationRegion (CPD4, SystemMemory, 0x0010D028, 0x04)
+    Field (CPD4, DWordAcc, NoLock, Preserve) {
+      DERR, 32,
+    }
+
+    ThermalZone (TZCL) {
+      Name (_STR, Unicode ("CPPC diagnostic: regulator or clock errors"))
+      Name (_TZP, 50)
+      Method (_TMP, 0, Serialized) {
+        If (DMAG != 0x47445043) { Return (2732) }
+        Return (2732 + (DERR % 10000))
+      }
     }
 
     ThermalZone (TZCH) {

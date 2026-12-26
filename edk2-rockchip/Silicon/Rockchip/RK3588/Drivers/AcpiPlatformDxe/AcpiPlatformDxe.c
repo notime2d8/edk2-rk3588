@@ -23,6 +23,7 @@
 #include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
 #include <Library/DevicePathLib.h>
+#include <Library/GpioLib.h>
 #include <Library/IoLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/UefiBootServicesTableLib.h>
@@ -30,6 +31,8 @@
 #include <Library/UefiRuntimeServicesTableLib.h>
 #include <AcpiTables.h>
 #include <RK3588Cppc.h>
+#include <RK3588Perf.h>
+#include <RK3588PowerKey.h>
 #include <VarStoreData.h>
 
 STATIC CONST EFI_GUID  mAcpiTableFile = {
@@ -107,6 +110,37 @@ AcpiUpdateSdtNameInteger (
   return EFI_NOT_FOUND;
 }
 
+//
+// The hardware spinlock that a board's ACPI clock device (\_SB.CLK0) and the
+// firmware's runtime drivers share: free, taken by one, not by another while
+// held, and freed again.  TRUE without one: such a board has no such device.
+//
+STATIC
+BOOLEAN
+RuntimeHwLockWorks (
+  VOID
+  )
+{
+  UINTN   Lock = FixedPcdGet32 (PcdI2cRuntimeHwLockAddress);
+  UINT32  Seen[4];
+
+  if (Lock == 0) {
+    return TRUE;
+  }
+
+  MmioWrite32 (Lock, 0);
+  Seen[0] = MmioRead32 (Lock) & 0xF;
+  MmioWrite32 (Lock, 2);
+  Seen[1] = MmioRead32 (Lock) & 0xF;
+  MmioWrite32 (Lock, 1);
+  Seen[2] = MmioRead32 (Lock) & 0xF;
+  MmioWrite32 (Lock, 0);
+  Seen[3] = MmioRead32 (Lock) & 0xF;
+
+  DEBUG ((DEBUG_INFO, "AcpiPlatform: hardware lock 0x%lx: %u %u %u %u\n", Lock, Seen[0], Seen[1], Seen[2], Seen[3]));
+  return (Seen[0] == 0) && (Seen[1] == 2) && (Seen[2] == 2) && (Seen[3] == 0);
+}
+
 STATIC
 VOID
 EFIAPI
@@ -142,8 +176,14 @@ AcpiDsdtFixupStatus (
     // The USB-C port controller for the OS (a board's PDC0 under its I2C
     // bus, TaishanPi 4M: I2C1), only with "USB-C DisplayPort" on: off, the
     // firmware never manages the port and the PHY keeps its fixed lanes.
+    // 2, "Before the OS only", hides it as well.  \_SB.PDC0: a board whose
+    // FUSB302 bus stays with the firmware (Indiedroid Nova).
     //
-    { "\\_SB.I2C1.PDC0._STA", !FixedPcdGetBool (PcdUsbcDpSupported) || PcdGet8 (PcdUsbcDp) != 0 },
+    { "\\_SB.I2C1.PDC0._STA", !FixedPcdGetBool (PcdUsbcDpSupported) || PcdGet8 (PcdUsbcDp) == 1 },
+    { "\\_SB.PDC0._STA",      !FixedPcdGetBool (PcdUsbcDpSupported) || PcdGet8 (PcdUsbcDp) == 1 },
+
+    // The clock chip for Windows, on a bus the firmware keeps using
+    { "\\_SB.CLK0._STA",      RuntimeHwLockWorks () },
   };
 
   for (Index = 0; Index < ARRAY_SIZE (DevStatus); Index++) {
@@ -195,6 +235,22 @@ AcpiDsdtFixupStatus (
 #define VDEC_SSDT_OEM_TABLE_ID  SIGNATURE_64 ('R', 'K', 'V', 'D', 'E', 'C', ' ', ' ')
 
 //
+// The video encoder SSDT (Venc.asl, OEM table ID "RKVENC"), the same way.
+//
+#define VENC_SSDT_OEM_TABLE_ID  SIGNATURE_64 ('R', 'K', 'V', 'E', 'N', 'C', ' ', ' ')
+
+//
+// The expansion header's GPIO SSDT (OEM table ID "RKRHPX"): only with
+// PcdAcpiHeaderGpioSupported and "Header GPIO for Apps" on; RK3588Dxe gives
+// the pins their GPIO function under the same condition (HeaderGpio.c).
+// \_SB.RHPX.FPIN says whether the pin shared with the fan's PWM output is
+// one of them: only while "Fan Mode" is Off.  I2CA and I2CB say whether the
+// first and second I2C pair are buses instead of GPIOs, SERA whether UART0
+// is there (\_SB.URT0), SPIA whether SPI1 is a bus (\_SB.SPI1).
+//
+#define HEADER_GPIO_SSDT_OEM_TABLE_ID  SIGNATURE_64 ('R', 'K', 'R', 'H', 'P', 'X', ' ', ' ')
+
+//
 // The CPU DVFS tables, the SSDT "RKCPPC" (Cppc.asl) and the PCCT
 // (Pcct.aslc), go in together or not at all: only on a board that sets
 // PcdAcpiCpuDvfsSupported, with "CPU Frequency Scaling" on in setup, and
@@ -203,6 +259,12 @@ AcpiDsdtFixupStatus (
 // the OS never sees a _CPC whose doorbell nobody answers.
 //
 #define CPPC_SSDT_OEM_TABLE_ID  SIGNATURE_64 ('R', 'K', 'C', 'P', 'P', 'C', ' ', ' ')
+
+//
+// The CPU idle states SSDT (CpuIdle.asl) and the CSRT always-on timer.
+//
+#define CPU_IDLE_SSDT_OEM_TABLE_ID  SIGNATURE_64 ('R', 'K', 'L', 'P', 'I', ' ', ' ', ' ')
+#define CSRT_TABLE_SIGNATURE        SIGNATURE_32 ('C', 'S', 'R', 'T')
 
 #define SCMI_CLK_CPUB01  2
 #define SCMI_CLK_CPUB23  3
@@ -407,6 +469,89 @@ CpuDvfsReady (
 }
 
 //
+// GPU and NPU speed for a program in the OS (Perf.asl, OEM table ID
+// "RKPERF"): installed once BL31 knows the board's GPU regulator.  A BL31
+// without the call answers SMC_UNK, and the OS then sees no device.
+//
+#define PERF_SSDT_OEM_TABLE_ID  SIGNATURE_64 ('R', 'K', 'P', 'E', 'R', 'F', ' ', ' ')
+#define SCMI_CLK_NPU            6
+
+STATIC
+BOOLEAN
+OsPerfReady (
+  VOID
+  )
+{
+  STATIC INT8   Ready = -1;       // BL31 takes the first call only
+  ARM_SMC_ARGS  Args;
+
+  if (Ready >= 0) {
+    return Ready == 1;
+  }
+
+  Ready = 0;
+  if (FixedPcdGet32 (PcdOsGpuRk806Id) == MAX_UINT32) {
+    return FALSE;
+  }
+
+  ZeroMem (&Args, sizeof (Args));
+  Args.Arg0 = RK_SIP_PERF_ENABLE;
+  Args.Arg1 = FixedPcdGet32 (PcdOsGpuRk806Id);
+  Args.Arg2 = FixedPcdGet32 (PcdOsGpuMemRk806Id);
+  Args.Arg3 = FixedPcdGet32 (PcdOsGpuMicroVolts);
+  //
+  // The NPU is powered later (RK3588Dxe Npu.c, ReadyToBoot), under this
+  // condition and at this voltage; BL31 looks at its power at every call.
+  //
+  if (FixedPcdGetBool (PcdAcpiNpuSupported) && (PcdGet8 (PcdAcpiNpu) != 0) &&
+      (CpuDvfsBigRegulator (SCMI_CLK_NPU) != 0))
+  {
+    Args.Arg4 = RK3588_PERF_NPU_UV;
+  }
+
+  ArmCallSmc (&Args);
+  DEBUG ((DEBUG_INFO, "AcpiPlatform: GPU and NPU speed for the OS: BL31 says 0x%lx\n", Args.Arg0));
+  Ready = (Args.Arg0 == 0) ? 1 : 0;
+  return Ready == 1;
+}
+
+//
+// The power key (PowerKey.asl, OEM table ID "RKPWRKEY"): installed when BL31
+// can read it.  A BL31 without the call answers SMC_UNK.
+//
+#define POWER_KEY_SSDT_OEM_TABLE_ID  SIGNATURE_64 ('R', 'K', 'P', 'W', 'R', 'K', 'E', 'Y')
+
+STATIC
+BOOLEAN
+PowerKeyReady (
+  VOID
+  )
+{
+  ARM_SMC_ARGS  Args;
+
+  if (!FixedPcdGetBool (PcdAcpiPowerKeySupported)) {
+    return FALSE;
+  }
+
+  ZeroMem (&Args, sizeof (Args));
+  Args.Arg0 = RK_SIP_POWER_KEY;
+  Args.Arg1 = RK3588_POWER_KEY_PROBE;
+  ArmCallSmc (&Args);
+  DEBUG ((DEBUG_INFO, "AcpiPlatform: power key for the OS: BL31 says 0x%lx\n", Args.Arg0));
+  if (Args.Arg0 != 0) {
+    return FALSE;
+  }
+
+  //
+  // The OS's GPIO driver sets no pin function.
+  //
+  GpioPinSetPull (RK3588_POWER_KEY_GPIO_GROUP, RK3588_POWER_KEY_GPIO_PIN, GPIO_PIN_PULL_UP);
+  GpioPinSetDirection (RK3588_POWER_KEY_GPIO_GROUP, RK3588_POWER_KEY_GPIO_PIN, GPIO_PIN_INPUT);
+  GpioPinSetFunction (RK3588_POWER_KEY_GPIO_GROUP, RK3588_POWER_KEY_GPIO_PIN, 0);
+  return TRUE;
+}
+
+//
 // The PCCT's doorbell is the register BL31 found to raise its interrupt.
 //
 #define PCCT_DOORBELL_ADDRESS_OFFSET  \
@@ -428,6 +573,46 @@ FanModeOnPoint (
     default:
       return 2732 + 600;  // 60.0 C, Balanced
   }
+}
+
+//
+// Core power-down needs BUSTIMER0 to wake the cores.  With CPU frequency
+// scaling on, Cppc.asl brings its own WFI-only _LPI and BL31's poll timer
+// runs on the cores, so the two are not combined.
+//
+STATIC
+BOOLEAN
+CpuIdlePowerDown (
+  VOID
+  )
+{
+  return FixedPcdGetBool (PcdAcpiSleepSupported) && (PcdGet8 (PcdAcpiCpuIdleStates) == 1) && !CpuDvfsReady ();
+}
+
+//
+// BUSTIMER0 channel 0 (Csrt.aslc), left stopped for the OS.  Linux
+// clk-rk3588.c: PCLK_BUSTIMER0 CLKGATE_CON(15) bit 12, CLK_BUS_TIMER_ROOT
+// CLKGATE_CON(15) bit 14 with its mux in CLKSEL_CON(60) bit 2 (0 xin24m, 1
+// clk_100m_src), CLK_BUSTIMER0 CLKGATE_CON(15) bit 15.  Bits 31:16 are the
+// write mask; a gate bit of 0 is clock on.
+//
+#define BUSTIMER_CLKSEL_CON60   (0xFD7C0000 + 0x0300 + 60 * 4)
+#define BUSTIMER_CLKGATE_CON15  (0xFD7C0000 + 0x0800 + 15 * 4)
+#define BUSTIMER_GATES          ((UINT32)(BIT12 | BIT14 | BIT15))
+#define BUSTIMER0_CH0_BASE      0xFEAE0000
+#define BUSTIMER_CONTROL        0x10
+#define BUSTIMER_INT_STATUS     0x18
+
+STATIC
+VOID
+CpuIdleTimerInit (
+  VOID
+  )
+{
+  MmioWrite32 (BUSTIMER_CLKSEL_CON60, BIT2 << 16);
+  MmioWrite32 (BUSTIMER_CLKGATE_CON15, BUSTIMER_GATES << 16);
+  MmioWrite32 (BUSTIMER0_CH0_BASE + BUSTIMER_CONTROL, 0);
+  MmioWrite32 (BUSTIMER0_CH0_BASE + BUSTIMER_INT_STATUS, 1);
 }
 
 STATIC
@@ -458,6 +643,56 @@ AcpiTableCheck (
     return TRUE;
   }
 
+  if ((AcpiHeader->Signature == EFI_ACPI_6_3_FIXED_ACPI_DESCRIPTION_TABLE_SIGNATURE) &&
+      (AcpiHeader->Length >= sizeof (EFI_ACPI_6_3_FIXED_ACPI_DESCRIPTION_TABLE)))
+  {
+    if (FixedPcdGetBool (PcdAcpiSleepSupported) && (PcdGet8 (PcdAcpiS0LowPowerIdle) != 0)) {
+      DEBUG ((DEBUG_INFO, "AcpiPlatform: Modern Standby on\n"));
+      ((EFI_ACPI_6_3_FIXED_ACPI_DESCRIPTION_TABLE *)AcpiHeader)->Flags |= EFI_ACPI_6_3_LOW_POWER_S0_IDLE_CAPABLE;
+    }
+
+    return TRUE;
+  }
+
+  if ((AcpiHeader->Signature == EFI_ACPI_6_3_SECONDARY_SYSTEM_DESCRIPTION_TABLE_SIGNATURE) &&
+      (AcpiHeader->OemTableId == CPU_IDLE_SSDT_OEM_TABLE_ID))
+  {
+    if (!FixedPcdGetBool (PcdAcpiSleepSupported) || CpuDvfsReady () ||
+        ((PcdGet8 (PcdAcpiS0LowPowerIdle) == 0) && (PcdGet8 (PcdAcpiCpuIdleStates) == 0)))
+    {
+      return FALSE;
+    }
+
+    if (AcpiUpdateSdtNameInteger (AcpiHeader, "LPIE", CpuIdlePowerDown () ? 1 : 0) != EFI_SUCCESS) {
+      DEBUG ((DEBUG_ERROR, "AcpiPlatform: CPU idle SSDT has no LPIE to patch, not installed\n"));
+      return FALSE;
+    }
+
+    DEBUG ((DEBUG_INFO, "AcpiPlatform: CPU idle states: %a\n", CpuIdlePowerDown () ? "core power-down" : "WFI"));
+    return TRUE;
+  }
+
+  if (AcpiHeader->Signature == CSRT_TABLE_SIGNATURE) {
+    if (!CpuIdlePowerDown ()) {
+      return FALSE;
+    }
+
+    CpuIdleTimerInit ();
+    return TRUE;
+  }
+
+  if ((AcpiHeader->Signature == EFI_ACPI_6_3_SECONDARY_SYSTEM_DESCRIPTION_TABLE_SIGNATURE) &&
+      (AcpiHeader->OemTableId == PERF_SSDT_OEM_TABLE_ID))
+  {
+    return OsPerfReady ();
+  }
+
+  if ((AcpiHeader->Signature == EFI_ACPI_6_3_SECONDARY_SYSTEM_DESCRIPTION_TABLE_SIGNATURE) &&
+      (AcpiHeader->OemTableId == POWER_KEY_SSDT_OEM_TABLE_ID))
+  {
+    return PowerKeyReady ();
+  }
+
   if ((AcpiHeader->Signature == EFI_ACPI_6_3_SECONDARY_SYSTEM_DESCRIPTION_TABLE_SIGNATURE) &&
       (AcpiHeader->OemTableId == NPU_SSDT_OEM_TABLE_ID))
   {
@@ -482,6 +717,55 @@ AcpiTableCheck (
     return TRUE;
   }
 
+  if ((AcpiHeader->Signature == EFI_ACPI_6_3_SECONDARY_SYSTEM_DESCRIPTION_TABLE_SIGNATURE) &&
+      (AcpiHeader->OemTableId == VENC_SSDT_OEM_TABLE_ID))
+  {
+    if (!FixedPcdGetBool (PcdAcpiVencSupported) || (PcdGet8 (PcdAcpiVenc) == 0)) {
+      DEBUG ((DEBUG_INFO, "AcpiPlatform: video encoder off in setup or unsupported here, its SSDT not installed\n"));
+      return FALSE;
+    }
+
+    DEBUG ((DEBUG_INFO, "AcpiPlatform: video encoder on, installing its SSDT\n"));
+    return TRUE;
+  }
+
+  if ((AcpiHeader->Signature == EFI_ACPI_6_3_SECONDARY_SYSTEM_DESCRIPTION_TABLE_SIGNATURE) &&
+      (AcpiHeader->OemTableId == HEADER_GPIO_SSDT_OEM_TABLE_ID))
+  {
+    if (!FixedPcdGetBool (PcdAcpiHeaderGpioSupported) || (PcdGet8 (PcdAcpiHeaderGpio) != 1)) {
+      DEBUG ((DEBUG_INFO, "AcpiPlatform: header GPIO off in setup or unsupported here, its SSDT not installed\n"));
+      return FALSE;
+    }
+
+    if ((FixedPcdGet8 (PcdHeaderGpioFanPin) != 0xFF) && (PcdGet8 (PcdAcpiFanControl) == ACPI_FAN_MODE_OFF) &&
+        (AcpiUpdateSdtNameInteger (AcpiHeader, "FPIN", 1) != EFI_SUCCESS))
+    {
+      DEBUG ((DEBUG_ERROR, "AcpiPlatform: header GPIO SSDT has no FPIN to patch, the fan pin is not a GPIO\n"));
+    }
+
+    if (((PcdGet8 (PcdAcpiHeaderI2c1) == 1) && (AcpiUpdateSdtNameInteger (AcpiHeader, "I2CA", 1) != EFI_SUCCESS)) ||
+        ((PcdGet8 (PcdAcpiHeaderI2c2) == 1) && (AcpiUpdateSdtNameInteger (AcpiHeader, "I2CB", 1) != EFI_SUCCESS)))
+    {
+      DEBUG ((DEBUG_ERROR, "AcpiPlatform: header GPIO SSDT has no I2CA or I2CB to patch, not installed\n"));
+      return FALSE;
+    }
+
+    if ((PcdGet8 (PcdAcpiHeaderUart) == 1) && (AcpiUpdateSdtNameInteger (AcpiHeader, "SERA", 1) != EFI_SUCCESS)) {
+      DEBUG ((DEBUG_ERROR, "AcpiPlatform: header GPIO SSDT has no SERA to patch, no serial port\n"));
+    }
+
+    if ((PcdGet8 (PcdAcpiHeaderSpi) == 1) && (AcpiUpdateSdtNameInteger (AcpiHeader, "SPIA", 1) != EFI_SUCCESS)) {
+      DEBUG ((DEBUG_ERROR, "AcpiPlatform: header GPIO SSDT has no SPIA to patch, no SPI bus\n"));
+    }
+
+    if ((PcdGet8 (PcdAcpiHeaderPwm) == 1) && (AcpiUpdateSdtNameInteger (AcpiHeader, "PWMA", 1) != EFI_SUCCESS)) {
+      DEBUG ((DEBUG_ERROR, "AcpiPlatform: header GPIO SSDT has no PWMA to patch, no PWM\n"));
+    }
+
+    DEBUG ((DEBUG_INFO, "AcpiPlatform: header GPIO on, installing its SSDT\n"));
+    return TRUE;
+  }
+
   if ((AcpiHeader->Signature != EFI_ACPI_6_3_SECONDARY_SYSTEM_DESCRIPTION_TABLE_SIGNATURE) ||
       (AcpiHeader->OemTableId != FAN_SSDT_OEM_TABLE_ID))
   {
@@ -493,6 +777,14 @@ AcpiTableCheck (
   }
 
   FanMode = PcdGet8 (PcdAcpiFanControl);
+
+  //
+  // A table with FMOD knows every mode itself, so that the OS can change it.
+  //
+  if (AcpiUpdateSdtNameInteger (AcpiHeader, "FMOD", (FanMode > ACPI_FAN_MODE_MAX) ? ACPI_FAN_MODE_BALANCED : FanMode) == EFI_SUCCESS) {
+    return TRUE;
+  }
+
   if ((FanMode == ACPI_FAN_MODE_ALWAYS_ON) || (FanMode == ACPI_FAN_MODE_OFF) ||
       (FanMode > ACPI_FAN_MODE_MAX))
   {

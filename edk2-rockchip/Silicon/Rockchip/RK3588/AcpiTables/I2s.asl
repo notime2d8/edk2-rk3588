@@ -35,6 +35,9 @@
         Package (2) { "rockchip,tx", 0 },
         Package (2) { "rockchip,rx", 1 },
         Package (2) { "rockchip,tplg", BOARD_I2S0_TPLG },
+        // The headset codec takes one bit and frame clock for both directions:
+        // RX runs on the TX clocks, as the device trees of these boards say.
+        Package (2) { "rockchip,trcm-sync-tx-only", 1 },
       }
     })
     Name (_DEP, Package () { \_SB.DMA0 })

@@ -47,7 +47,7 @@
  *
  *  _DSM, UUID 8599ea0d-52b6-41f1-993a-ce314872566c (the RK3576 one),
  *  revision 0:
- *    function 0  supported functions: 0x3
+ *    function 0  supported functions: 0x10003
  *    function 1  soft-reset one core: Arg3 = Package () { core }, core 0, 1
  *                or 2.  Asserts the core's srst_a and srst_h for 10 us,
  *                then releases them: rocket_core_reset()'s sequence.
@@ -58,6 +58,14 @@
  *                The CRU is shared by every block on the SoC, so it is not
  *                in _CRS.  The writes are masked (the upper half of each
  *                register is a write enable), so no other reset moves.
+ *    function 16 load, for PERF.NLOD (Perf.asl) and no other caller: 1 when
+ *                a core runs a job or has started one since the last call, 0
+ *                when none has, Ones when that cannot be read now.  It is here
+ *                because _DSM is Serialized: a core is never read while
+ *                function 1 holds its resets.  Functions 2 to 15 are left to upstream,
+ *                whose function 2 is a clock switch.
+ *                A job start writes its command address to +0x10 and 1 to
+ *                +0x08 (PC_OPERATION_ENABLE), its end 0 to +0x08.
  *
  *  _CCA 0: the NPU is not cache coherent.
  *
@@ -104,6 +112,32 @@ DefinitionBlock ("Npu.aml", "SSDT", 2, "RKCP  ", "RKNPU   ", 1)
         SR30, 32
       }
 
+      // Each core's PC_OPERATION_ENABLE and PC_BASE_ADDRESS.  Read only, and
+      // only by _DSM function 16.
+      OperationRegion (PC0, SystemMemory, 0xFDAB0008, 0xC)
+      Field (PC0, DWordAcc, NoLock, Preserve) {
+        OE0, 32,
+        , 32,
+        BA0, 32
+      }
+      OperationRegion (PC1, SystemMemory, 0xFDAC0008, 0xC)
+      Field (PC1, DWordAcc, NoLock, Preserve) {
+        OE1, 32,
+        , 32,
+        BA1, 32
+      }
+      OperationRegion (PC2, SystemMemory, 0xFDAD0008, 0xC)
+      Field (PC2, DWordAcc, NoLock, Preserve) {
+        OE2, 32,
+        , 32,
+        BA2, 32
+      }
+      // The last call's addresses; LSET 0 until there was one.
+      Name (LSET, 0)
+      Name (LA0, 0)
+      Name (LA1, 0)
+      Name (LA2, 0)
+
       Method (_STA, 0, Serialized) {
         If (((PSTA & 0x2) == 0) &&
             ((PREP & 0x1C) == 0x1C) &&
@@ -124,7 +158,7 @@ DefinitionBlock ("Npu.aml", "SSDT", 2, "RKCP  ", "RKNPU   ", 1)
       Method (_DSM, 4, Serialized) {
         If (Arg0 == ToUUID ("8599ea0d-52b6-41f1-993a-ce314872566c")) {
           If (Arg2 == 0) {
-            Return (Buffer () { 0x03 })
+            Return (Buffer () { 0x03, 0x00, 0x01 })
           }
           If (Arg2 == 1) {
             Local0 = DerefOf (Arg3[0])
@@ -147,6 +181,27 @@ DefinitionBlock ("Npu.aml", "SSDT", 2, "RKCP  ", "RKNPU   ", 1)
               Return (0)
             }
             Return (1)
+          }
+          If (Arg2 == 16) {
+            If ((_STA () != 0xF) || ((SR30 & 0x140) != 0) ||
+                ((SR27 & 0x5) != 0) || ((SR28 & 0x5) != 0)) {
+              Return (Ones)
+            }
+            Local0 = ((OE0 | OE1 | OE2) != 0)
+            Local1 = BA0
+            Local2 = BA1
+            Local3 = BA2
+            If ((LSET != 0) && ((Local1 != LA0) || (Local2 != LA1) || (Local3 != LA2))) {
+              Local0 = 1
+            }
+            LA0 = Local1
+            LA1 = Local2
+            LA2 = Local3
+            LSET = 1
+            If (Local0 != 0) {
+              Return (1)
+            }
+            Return (0)
           }
         }
         Return (Buffer () { 0x00 })
