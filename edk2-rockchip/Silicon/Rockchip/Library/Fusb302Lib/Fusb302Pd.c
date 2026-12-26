@@ -27,16 +27,15 @@
  *  What it does not do: PD 3.0, extended messages, SOP' cable discovery
  *  (Linux's FUSB302 driver does not either), PR_Swap/DR_Swap/VCONN_Swap
  *  (rejected), a sink-side contract (a monitor that powers the board's
- *  port presents Rp, and Fusb302Probe does not call it a sink), and
- *  re-entry after a hard reset beyond one VBUS cycle.
+ *  port presents Rp, and Fusb302Probe does not call it a sink), and VBUS
+ *  off and on (the port's owner decides that, UsbcDp.c).
  *
  *  Ported from the RK3576 tree's Rk3576Fusb302Pd.c (edk2-rk3576 03c07b2):
  *  the PD state now lives in FUSB302_DP so Fusb302DpService can go on, the
- *  caps stop early for a partner that never acknowledges one (no PD at all,
- *  a USB disk), VBUS is cycled only for one that did, and the lane count
- *  follows the pin assignment (D two lanes, C and E four).
- *
- *  THIS FILE HAS NOT BEEN RUN ON HARDWARE.
+ *  caps of a round stop early for a partner that never acknowledges one (no
+ *  PD at all, a USB disk), more rounds follow for a monitor that is still
+ *  starting, and the lane count follows the pin assignment (D two lanes, C
+ *  and E four).
  *
  *  Copyright (c) 2026, Ga Hing Woo <gahing@gahingwoo.com>
  *
@@ -108,10 +107,8 @@
 #define T_VDM_RESPONSE          60000
 #define T_TX_DONE               10000     // three retries of a 39-byte message
 #define T_HPD_WAIT              2000000   // an adapter's HPD after Configure
-#define T_VBUS_OFF              1000000   // tSafe0V + tSrcRecover, about 1.4 s
-#define T_VBUS_ON               100000
 
-#define CAPS_TRIES              10        // nCapsCount is 50; 1.5 s is plenty
+#define CAPS_TRIES              10        // of one round; nCapsCount is 50
 #define CAPS_TRIES_NO_GOODCRC   6         // none acknowledged: no PD on the far end
 
 typedef struct {
@@ -133,6 +130,8 @@ typedef struct {
   CONST CHAR8    *Name;
   UINT32         Pdo;
   UINT8          IrqA;      // INTERRUPTA bits seen and not yet used
+  UINT32         Tries;     // Source_Capabilities of one round
+  UINT32         HpdWait;   // for an adapter's HPD after Configure
   FUSB302_DP     *Dp;       // also MessageIDs (RxId -1: none yet) and Contract
 } PD_CTX;
 
@@ -539,7 +538,7 @@ PdContract (
   PD_RX   Rx;
   UINT32  Try;
 
-  for (Try = 0; Try < CAPS_TRIES && !Ctx->Dp->Contract; Try++) {
+  for (Try = 0; Try < Ctx->Tries && !Ctx->Dp->Contract; Try++) {
     //
     // No GoodCRC to any of them: nothing on the far end speaks PD (a USB
     // disk, a keyboard), and waiting longer only delays the boot.
@@ -549,7 +548,10 @@ PdContract (
     }
 
     if (!PdTxSourceCaps (Ctx)) {
-      MicroSecondDelay (T_SEND_SOURCE_CAP);
+      if (Try + 1 < Ctx->Tries) {
+        MicroSecondDelay (T_SEND_SOURCE_CAP);
+      }
+
       continue;
     }
 
@@ -593,6 +595,7 @@ PdVdm (
   UINT32  Try;
   PD_RX   Rx;
 
+  Ctx->Dp->Answered = FALSE;   // no answer to this one: worth asking again
   Ans->N   = 0;
   Ans->Hdr = 0;
   Obj[0]   = UpdVdmHeader (Svid, Cmd, ObjPos, UPD_VDM_REQ);
@@ -618,11 +621,13 @@ PdVdm (
 
     switch (UpdVdmCmdType (Ans->Obj[0])) {
       case UPD_VDM_ACK:
+        Ctx->Dp->Answered = TRUE;
         return TRUE;
       case UPD_VDM_BUSY:
         MicroSecondDelay (50000);
         continue;
       default:
+        Ctx->Dp->Answered = TRUE;
         return FALSE;
     }
   }
@@ -727,8 +732,8 @@ PdEnterDp (
   // An adapter raises HPD once its own DP or HDMI side has a monitor; the
   // Status ACK may have come first.  Wait a little for the Attention.
   //
-  if (!Dp->Hpd) {
-    Rx = PdWait (Ctx, WantDpHpd, 0, T_HPD_WAIT, &Ans);
+  if (!Dp->Hpd && (Ctx->HpdWait != 0)) {
+    Rx = PdWait (Ctx, WantDpHpd, 0, Ctx->HpdWait, &Ans);
     if (Rx == PdRxMsg) {
       TakeStatus (Ctx, Ans.Obj[1]);
     }
@@ -777,20 +782,109 @@ StepName (
   return ((UINTN)Step < ARRAY_SIZE (Names)) ? Names[Step] : "?";
 }
 
+STATIC
+VOID
+LogDp (
+  IN CONST FUSB302_BUS  *Bus,
+  IN CONST FUSB302_DP   *Dp
+  )
+{
+  DEBUG ((
+    DEBUG_INFO,
+    "%a DP alt mode: %a; caps sent %u acked %u, hard resets %u, VCONN %a; id 0x%08x mode 0x%08x "
+    "status 0x%08x config 0x%08x; pin %c (%u lanes), HPD %a\n",
+    Bus->Name,
+    StepName (Dp->Step),
+    Dp->CapsSent,
+    Dp->CapsAcked,
+    Dp->HardResets,
+    Dp->Vconn ? "on" : "off",
+    Dp->IdHeader,
+    Dp->ModeVdo,
+    Dp->StatusVdo,
+    Dp->ConfigVdo,
+    Dp->PinName,
+    Dp->DpLanes,
+    Dp->Hpd ? "high" : "low"
+    ));
+}
+
+/*
+ * Rounds of capabilities, then the alt mode, until it is entered, the
+ * partner said what it is, or KeepWaiting has had enough.  A Hard Reset
+ * from the partner starts over with the power on: a sink waiting for VBUS
+ * to go away takes the capabilities after its own timeout.
+ */
+STATIC
+VOID
+PdRounds (
+  IN OUT PD_CTX                *Ctx,
+  IN     FUSB302_KEEP_WAITING  KeepWaiting  OPTIONAL
+  )
+{
+  FUSB302_DP  *Dp;
+  PD_RX       Rx;
+
+  Dp = Ctx->Dp;
+  for ( ; ; ) {
+    if (!Dp->Contract) {
+      Dp->Step = Fusb302DpStepPdInit;
+      Rx       = PdContract (Ctx);
+      if (Rx == PdRxError) {
+        return;
+      }
+
+      if (Rx == PdRxHardReset) {
+        Dp->HardResets++;
+        if (!PdInit (Ctx, Dp->Cc1, Dp->Vconn)) {
+          return;
+        }
+      }
+    }
+
+    if (Dp->Contract) {
+      Dp->Step = Fusb302DpStepContract;
+      PdEnterDp (Ctx);
+      if (Dp->Configured || (Dp->Answered && Dp->Contract)) {
+        return;
+      }
+    }
+
+    if ((KeepWaiting == NULL) || !KeepWaiting (Dp)) {
+      return;
+    }
+  }
+}
+
+STATIC
+VOID
+PdContext (
+  IN  CONST FUSB302_BUS  *Bus,
+  IN  FUSB302_DP         *Dp,
+  OUT PD_CTX             *Ctx
+  )
+{
+  ZeroMem (Ctx, sizeof (*Ctx));
+  Ctx->Base    = Bus->I2cBase;
+  Ctx->Name    = Bus->Name;
+  Ctx->Pdo     = UpdSourcePdo ((Bus->VbusMilliAmps != 0) ? Bus->VbusMilliAmps : 500);
+  Ctx->Dp      = Dp;
+  Ctx->Tries   = CAPS_TRIES;
+  Ctx->HpdWait = T_HPD_WAIT;
+}
+
 VOID
 EFIAPI
 Fusb302DpAltMode (
-  IN  CONST FUSB302_BUS    *Bus,
-  IN  CONST FUSB302_STATE  *State,
-  IN  FUSB302_VBUS_SET     VbusSet  OPTIONAL,
-  OUT FUSB302_DP           *Dp
+  IN  CONST FUSB302_BUS     *Bus,
+  IN  CONST FUSB302_STATE   *State,
+  IN  FUSB302_KEEP_WAITING  KeepWaiting  OPTIONAL,
+  OUT FUSB302_DP            *Dp
   )
 {
   FUSB302_BUS_SAVED  Saved;
   PD_CTX             Ctx;
   BOOLEAN            Cc1;
-  UINT32             Attempt;
-  PD_RX              Rx;
 
   ZeroMem (Dp, sizeof (*Dp));
   Dp->PinName = '-';
@@ -803,11 +897,7 @@ Fusb302DpAltMode (
 
   Cc1     = State->Orientation == Fusb302OrientationNormal;
   Dp->Cc1 = Cc1;
-  ZeroMem (&Ctx, sizeof (Ctx));
-  Ctx.Base = Bus->I2cBase;
-  Ctx.Name = Bus->Name;
-  Ctx.Pdo  = UpdSourcePdo ((Bus->VbusMilliAmps != 0) ? Bus->VbusMilliAmps : 500);
-  Ctx.Dp   = Dp;
+  PdContext (Bus, Dp, &Ctx);
 
   Dp->RxId = -1;
   if (!Fusb302BusOpen (Bus, FUSB302_I2C_HZ_PD, &Saved)) {
@@ -819,75 +909,49 @@ Fusb302DpAltMode (
     Dp->Vconn = TRUE;
   }
 
-  for (Attempt = 0; Attempt < 3 && Dp->Step < Fusb302DpStepConfigured; Attempt++) {
-    if (!PdInit (&Ctx, Cc1, Dp->Vconn)) {
-      DEBUG ((DEBUG_ERROR, "%a DP alt mode: FUSB302 PD set-up failed on I2C\n", Bus->Name));
-      break;
-    }
-
-    if (Dp->Vconn && (Attempt == 0)) {
+  if (!PdInit (&Ctx, Cc1, Dp->Vconn)) {
+    DEBUG ((DEBUG_ERROR, "%a DP alt mode: FUSB302 PD set-up failed on I2C\n", Bus->Name));
+  } else {
+    if (Dp->Vconn) {
       MicroSecondDelay (10000);   // the e-marker or the adapter's controller powers up
     }
 
-    Dp->Step = Fusb302DpStepPdInit;
-    Rx       = PdContract (&Ctx);
-    if ((Rx == PdRxHardReset) || ((Rx == PdRxNone) && !Dp->Contract)) {
-      //
-      // A hard reset from the partner, or no Request at all: a sink that
-      // gave up on PD (its SinkWaitCap ran out while VBUS was on through
-      // the boot menu) starts over only after VBUS goes away.  A source
-      // answers a hard reset the same way (tcpm.c SRC_HARD_RESET_VBUS_OFF).
-      // A partner that never acknowledged a single message has no PD; a
-      // VBUS cycle would only power-cycle a USB disk.
-      //
-      if ((VbusSet == NULL) || Dp->VbusCycled ||
-          ((Rx != PdRxHardReset) && (Dp->CapsAcked == 0)))
-      {
-        break;
-      }
-
-      DEBUG ((DEBUG_INFO, "%a DP alt mode: no contract (%u caps sent), switching VBUS off and on\n",
-              Bus->Name, Dp->CapsSent));
-      VbusSet (FALSE);
-      MicroSecondDelay (T_VBUS_OFF);
-      VbusSet (TRUE);
-      MicroSecondDelay (T_VBUS_ON);
-      Dp->VbusCycled = TRUE;
-      continue;
-    }
-
-    if (Rx == PdRxError) {
-      break;
-    }
-
-    Dp->Step = Fusb302DpStepContract;
-    PdEnterDp (&Ctx);
-    if (!Dp->Contract) {
-      // A Soft_Reset during discovery: once more from the caps.
-      continue;
-    }
-
-    break;
+    PdRounds (&Ctx, KeepWaiting);
   }
 
-  DEBUG ((
-    DEBUG_INFO,
-    "%a DP alt mode: %a; caps sent %u acked %u, VCONN %a, VBUS cycled %u; id 0x%08x mode 0x%08x "
-    "status 0x%08x config 0x%08x; pin %c (%u lanes), HPD %a\n",
-    Bus->Name,
-    StepName (Dp->Step),
-    Dp->CapsSent,
-    Dp->CapsAcked,
-    Dp->Vconn ? "on" : "off",
-    Dp->VbusCycled,
-    Dp->IdHeader,
-    Dp->ModeVdo,
-    Dp->StatusVdo,
-    Dp->ConfigVdo,
-    Dp->PinName,
-    Dp->DpLanes,
-    Dp->Hpd ? "high" : "low"
-    ));
+  LogDp (Bus, Dp);
+  Fusb302BusClose (Bus, &Saved);
+}
+
+VOID
+EFIAPI
+Fusb302DpTryAgain (
+  IN     CONST FUSB302_BUS  *Bus,
+  IN OUT FUSB302_DP         *Dp,
+  IN     BOOLEAN            Fresh
+  )
+{
+  FUSB302_BUS_SAVED  Saved;
+  PD_CTX             Ctx;
+
+  if (!Fusb302BusOpen (Bus, FUSB302_I2C_HZ_PD, &Saved)) {
+    return;
+  }
+
+  PdContext (Bus, Dp, &Ctx);
+  Ctx.Tries   = 1;
+  Ctx.HpdWait = 0;    // Fusb302DpService finds the Attention
+  if (Fresh) {
+    Dp->Contract = FALSE;
+  }
+
+  if (!Fresh || PdInit (&Ctx, Dp->Cc1, Dp->Vconn)) {
+    PdRounds (&Ctx, NULL);
+  }
+
+  if (Dp->Configured) {
+    LogDp (Bus, Dp);
+  }
 
   Fusb302BusClose (Bus, &Saved);
 }
@@ -913,11 +977,7 @@ Fusb302DpService (
     return FUSB302_DP_EVENT_BUSY;
   }
 
-  ZeroMem (&Ctx, sizeof (Ctx));
-  Ctx.Base     = Bus->I2cBase;
-  Ctx.Name     = Bus->Name;
-  Ctx.Pdo      = UpdSourcePdo ((Bus->VbusMilliAmps != 0) ? Bus->VbusMilliAmps : 500);
-  Ctx.Dp       = Dp;
+  PdContext (Bus, Dp, &Ctx);
   Events       = 0;
   HpdBefore    = Dp->Hpd;
   StatusBefore = Dp->StatusVdo;

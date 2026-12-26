@@ -9,7 +9,9 @@
  *
  *    1. The board's FUSB302 (UsbcPortLib) measures CC: what is attached and
  *       which way round.
- *    2. A sink: VBUS on, then PD and DisplayPort Alt Mode (Fusb302Lib).
+ *    2. A sink: VBUS on, then PD and DisplayPort Alt Mode (Fusb302Lib);
+ *       with no monitor on HDMI, a few seconds of patience for one that
+ *       lives on that VBUS and is still starting.
  *       Pin D gives two DP lanes beside USB3, C or E four DP lanes.
  *    3. The PHY's lane mux, DP lane select and AUX polarity follow the
  *       orientation and the lane count (UsbDpTypecMap.h); the SBU bias pins
@@ -20,7 +22,8 @@
  *       a DP0 monitor that is really on USB-C.
  *
  *  While the firmware runs (a 200 ms timer from EndOfDxe): a sink plugged
- *  in is negotiated as at boot and the PHY re-mapped; HPD from the
+ *  in is negotiated as at boot and the PHY re-mapped, one that did not
+ *  answer yet is asked again; HPD from the
  *  partner's Attentions is copied to the GRF; a detach is noticed.  When a
  *  DP monitor comes or its HPD rises, the gRockchipDisplayHotplugEventGuid
  *  group is signalled and LcdGraphicsOutputDxe lights DP0 with the current
@@ -61,6 +64,22 @@
 #define USBC_VBUS_ON_US      150000          // a sink's PD controller boots on VBUS
 #define USBC_GONE_POLLS      2               // open readings in a row for a detach
 
+//
+// A monitor powered by this port takes seconds to start, answers PD late and
+// lets go of its CC line on the way.  Taking VBUS away then starts it over,
+// and it is late again.  So the capabilities are offered for a long while,
+// VBUS stays through a gap on CC, and it is switched off and on at most
+// once, for a sink that spoke PD and had time to finish.  All in ms.
+//
+#define USBC_BOOT_WAIT_SILENT  6000    // no other monitor: for one that answers nothing yet
+#define USBC_BOOT_WAIT_PD      10000   // ... and for one that began to
+#define USBC_OFFER             20000   // from the timer, after VBUS came on
+#define USBC_STARTING          15000   // CC opening this soon after VBUS may be a start
+#define USBC_VBUS_HOLD         3000
+#define USBC_CUT_AFTER_ON      8000
+#define USBC_CUT_AFTER_RESET   4000
+#define USBC_VBUS_OFF          1000    // tSafe0V + tSrcRecover
+
 typedef enum {
   UsbcPortOff = 0,   // no chip, or an I2C error: never looked at again
   UsbcPortIdle,      // nothing attached; FUSB302 in watch mode
@@ -81,6 +100,16 @@ typedef struct {
   UINT32             Hpd;           // USBDP_PHY_HPD_* last written
   EFI_EVENT          Timer;
   BOOLEAN            InTimer;
+  //
+  // Times in ms, 0: not running.
+  //
+  UINT64             VbusOnAt;      // VBUS came on for this sink
+  UINT64             HoldUntil;     // idle, VBUS kept for a monitor that is starting
+  UINT64             CutAfter;      // VBUS off and on only after this
+  UINT64             CutUntil;      // VBUS is off for that, until this
+  BOOLEAN            PdSeen;        // the sink acknowledged a message since VbusOnAt
+  BOOLEAN            CutDone;
+  BOOLEAN            Fresh;         // the sink's PD state is gone: MessageIDs from 0
 } USBC_DP_PORT;
 
 STATIC USBC_DP_PORT  mUsbc;
@@ -145,6 +174,64 @@ SetSbu (
       P->Port->SbuSet (FALSE, FALSE);
     }
   }
+}
+
+STATIC
+UINT64
+NowMs (
+  VOID
+  )
+{
+  return DivU64x32 (GetTimeInNanoSecond (GetPerformanceCounter ()), 1000000);
+}
+
+STATIC
+VOID
+VbusOn (
+  IN USBC_DP_PORT  *P
+  )
+{
+  P->Port->VbusSet (TRUE);
+  P->VbusOnAt = NowMs ();
+  P->CutAfter = P->VbusOnAt + USBC_CUT_AFTER_ON;
+  P->CutUntil = 0;
+}
+
+STATIC
+VOID
+VbusOff (
+  IN USBC_DP_PORT  *P
+  )
+{
+  if (P->Port->VbusGet ()) {
+    P->Port->VbusSet (FALSE);
+  }
+
+  P->HoldUntil = 0;
+  P->CutUntil  = 0;
+  P->PdSeen    = FALSE;
+  P->CutDone   = FALSE;
+}
+
+/**
+  At boot, with no monitor on another connector: wait for one on USB-C that
+  is still starting, so that the GOP comes up on it.
+**/
+STATIC
+BOOLEAN
+EFIAPI
+BootKeepWaiting (
+  IN CONST FUSB302_DP  *Dp
+  )
+{
+  UINT64  Waited;
+
+  if ((mUsbc.Port->OtherDisplay == NULL) || mUsbc.Port->OtherDisplay ()) {
+    return FALSE;
+  }
+
+  Waited = NowMs () - mUsbc.VbusOnAt;
+  return Waited < (((Dp->CapsAcked != 0) || (Dp->HardResets != 0)) ? USBC_BOOT_WAIT_PD : USBC_BOOT_WAIT_SILENT);
 }
 
 /**
@@ -216,46 +303,75 @@ LogPhy (
 }
 
 /**
+  After Fusb302DpAltMode or Fusb302DpTryAgain: the port state and lane map.
+**/
+STATIC
+VOID
+TakeDp (
+  IN USBC_DP_PORT  *P
+  )
+{
+  UINT32  Lanes;
+
+  Lanes    = 2;
+  P->State = UsbcPortSinkUsb;
+  if (P->Dp.Configured && ((P->Dp.DpLanes == 2) || (P->Dp.DpLanes == 4))) {
+    Lanes    = P->Dp.DpLanes;
+    P->State = UsbcPortSinkDp;
+  }
+
+  if ((P->Dp.CapsAcked != 0) || (P->Dp.HardResets != 0)) {
+    P->PdSeen = TRUE;
+  }
+
+  UdpTypecMap (P->Probe.Orientation == Fusb302OrientationReverse, Lanes, &P->Map);
+}
+
+/**
   What Fusb302Probe found, turned into the port state and the lane map:
-  VBUS for a sink, then the alt mode.  VbusCycle allows Fusb302DpAltMode
-  to switch VBUS off and on once.
+  VBUS for a sink, then the alt mode.
 **/
 STATIC
 VOID
 Attach (
-  IN USBC_DP_PORT  *P,
-  IN BOOLEAN       VbusCycle
+  IN USBC_DP_PORT          *P,
+  IN FUSB302_KEEP_WAITING  KeepWaiting  OPTIONAL
   )
 {
-  CONST USBC_PORT  *Port;
-  BOOLEAN          Flip;
-  UINT32           Lanes;
+  CONST USBC_PORT      *Port;
+  FUSB302_ORIENTATION  Before;
 
-  Port  = P->Port;
-  Flip  = FALSE;
-  Lanes = 2;
+  Port   = P->Port;
+  Before = P->Probe.Orientation;
   ZeroMem (&P->Dp, sizeof (P->Dp));
+  UdpTypecMap (FALSE, 2, &P->Map);
 
   Fusb302Probe (&Port->Fusb302, &P->Probe);
   switch (P->Probe.Partner) {
     case Fusb302Sink:
-      Flip = (P->Probe.Orientation == Fusb302OrientationReverse);
-      if (!Port->VbusGet ()) {
-        Port->VbusSet (TRUE);
-        MicroSecondDelay (USBC_VBUS_ON_US);
+      if ((P->HoldUntil != 0) && (P->Probe.Orientation != Before)) {
+        // Back the other way round: another plug, not a monitor's start.
+        VbusOff (P);
+        MicroSecondDelay (USBC_VBUS_OFF * 1000);
       }
 
-      Fusb302DpAltMode (&Port->Fusb302, &P->Probe, VbusCycle ? Port->VbusSet : NULL, &P->Dp);
-      if (P->Dp.Configured && ((P->Dp.DpLanes == 2) || (P->Dp.DpLanes == 4))) {
-        Lanes    = P->Dp.DpLanes;
-        P->State = UsbcPortSinkDp;
-      } else {
-        P->State = UsbcPortSinkUsb;
+      if ((P->HoldUntil == 0) || !Port->VbusGet ()) {
+        if (!Port->VbusGet ()) {
+          VbusOn (P);
+          MicroSecondDelay (USBC_VBUS_ON_US);
+        } else {
+          VbusOn (P);
+        }
       }
 
+      P->HoldUntil = 0;
+      P->Fresh     = FALSE;
+      Fusb302DpAltMode (&Port->Fusb302, &P->Probe, KeepWaiting, &P->Dp);
+      TakeDp (P);
       break;
 
     case Fusb302Source:
+      VbusOff (P);
       P->State = UsbcPortSource;
       break;
 
@@ -270,7 +386,6 @@ Attach (
       break;
   }
 
-  UdpTypecMap (Flip, Lanes, &P->Map);
   P->GoneCount = 0;
 }
 
@@ -298,15 +413,99 @@ GoIdle (
   SetSbu (P, FALSE);
   //
   // Our 5 V off once the sink is gone, so that a charger or a PC plugged
-  // in next meets no second source (mainline tcpm, SRC_UNATTACHED).
+  // in next meets no second source (mainline tcpm, SRC_UNATTACHED).  Not
+  // yet for one that got it seconds ago: it may only be starting.
   //
-  if (P->Port->VbusGet ()) {
-    P->Port->VbusSet (FALSE);
+  if (((P->State == UsbcPortSinkUsb) || (P->State == UsbcPortSinkDp)) &&
+      (NowMs () - P->VbusOnAt < USBC_STARTING))
+  {
+    P->HoldUntil = NowMs () + USBC_VBUS_HOLD;
+  } else {
+    VbusOff (P);
   }
+
   P->State       = UsbcPortIdle;
   P->IgnoreLines = 0;
   P->GoneCount   = 0;
   Fusb302WatchStart (&P->Port->Fusb302);
+}
+
+/**
+  A sink was found, or got to the alt mode later: the PHY, the SBU bias and
+  HPD follow, and the GOP looks at DP0.
+**/
+STATIC
+VOID
+ApplySink (
+  IN USBC_DP_PORT  *P,
+  IN CONST CHAR8   *When
+  )
+{
+  UsbDpPhyTypecApply (P->Id, &P->Map);
+  if ((P->State == UsbcPortSinkUsb) || (P->State == UsbcPortSinkDp)) {
+    SetSbu (P, TRUE);
+  }
+
+  if (P->State == UsbcPortSinkDp) {
+    SetHpd (P, P->Dp.Hpd ? USBDP_PHY_HPD_HIGH : USBDP_PHY_HPD_LOW);
+  }
+
+  LogPhy (P, When);
+  if ((P->State == UsbcPortSinkDp) && P->Dp.Hpd) {
+    SignalHotplug ("DisplayPort monitor plugged in");
+  }
+}
+
+/**
+  A sink without the alt mode, one timer tick: our capabilities once more,
+  as long as it may still be starting.
+
+  @retval TRUE  Nothing else to do in this tick.
+**/
+STATIC
+BOOLEAN
+OfferAgain (
+  IN USBC_DP_PORT  *P
+  )
+{
+  UINT64  Now;
+
+  Now = NowMs ();
+  if (P->CutUntil != 0) {
+    if (Now >= P->CutUntil) {
+      VbusOn (P);
+      P->Fresh = TRUE;
+    }
+
+    return TRUE;
+  }
+
+  if (P->Dp.Answered || (Now - P->VbusOnAt >= USBC_OFFER)) {
+    return FALSE;
+  }
+
+  if (P->PdSeen && !P->Dp.Contract && !P->CutDone && (Now >= P->CutAfter)) {
+    //
+    // It spoke PD and never got to a contract, in all that time: a sink that
+    // gave up on PD starts over only after VBUS went away.
+    //
+    DEBUG ((DEBUG_INFO, "UsbcDp: no contract (%u caps sent, %u acked), VBUS off and on once\n",
+            P->Dp.CapsSent, P->Dp.CapsAcked));
+    P->Port->VbusSet (FALSE);
+    P->CutDone  = TRUE;
+    P->CutUntil = Now + USBC_VBUS_OFF;
+    return TRUE;
+  }
+
+  Fusb302DpTryAgain (&P->Port->Fusb302, &P->Dp, P->Fresh);
+  P->Fresh = FALSE;
+  TakeDp (P);
+  if (P->State == UsbcPortSinkDp) {
+    ApplySink (P, "late");
+    return TRUE;
+  }
+
+  return FALSE;
 }
 
 STATIC
@@ -342,6 +541,10 @@ UsbcDpTimer (
   P->InTimer = TRUE;
   switch (P->State) {
     case UsbcPortIdle:
+      if ((P->HoldUntil != 0) && (NowMs () >= P->HoldUntil)) {
+        VbusOff (P);
+      }
+
       if (!Fusb302WatchPoll (&P->Port->Fusb302, &Lines)) {
         break;
       }
@@ -357,7 +560,7 @@ UsbcDpTimer (
 
       DEBUG ((DEBUG_INFO, "UsbcDp: something on CC%a%a, probing\n",
               (Lines & BIT0) ? "1" : "", (Lines & BIT1) ? "2" : ""));
-      Attach (P, TRUE);
+      Attach (P, NULL);
       if (P->Probe.Partner == Fusb302Busy) {
         break;
       }
@@ -373,20 +576,7 @@ UsbcDpTimer (
         break;
       }
 
-      UsbDpPhyTypecApply (P->Id, &P->Map);
-      if ((P->State == UsbcPortSinkUsb) || (P->State == UsbcPortSinkDp)) {
-        SetSbu (P, TRUE);
-      }
-
-      if (P->State == UsbcPortSinkDp) {
-        SetHpd (P, P->Dp.Hpd ? USBDP_PHY_HPD_HIGH : USBDP_PHY_HPD_LOW);
-      }
-
-      LogPhy (P, "hot-plug");
-      if ((P->State == UsbcPortSinkDp) && P->Dp.Hpd) {
-        SignalHotplug ("DisplayPort monitor plugged in");
-      }
-
+      ApplySink (P, "hot-plug");
       break;
 
     case UsbcPortSinkDp:
@@ -401,8 +591,22 @@ UsbcDpTimer (
       }
 
       if ((Events & FUSB302_DP_EVENT_HARD_RESET) != 0) {
-        // The partner dropped the contract and the mode; start over.
-        GoIdle (P, "partner sent Hard Reset");
+        //
+        // The partner dropped the contract and the mode; start over.  tcpm
+        // takes VBUS away here, which would start a monitor that lives on
+        // it over too: the capabilities first, VBUS if they fail.
+        //
+        DEBUG ((DEBUG_INFO, "UsbcDp: partner sent Hard Reset, offering again\n"));
+        SetHpd (P, USBDP_PHY_HPD_LOW);
+        P->State         = UsbcPortSinkUsb;
+        P->GoneCount     = 0;
+        P->PdSeen        = TRUE;
+        P->Fresh         = TRUE;
+        P->Dp.Configured = FALSE;
+        P->Dp.Answered   = FALSE;
+        P->Dp.Hpd        = FALSE;
+        P->VbusOnAt      = NowMs ();
+        P->CutAfter      = P->VbusOnAt + USBC_CUT_AFTER_RESET;
         break;
       }
 
@@ -420,6 +624,10 @@ UsbcDpTimer (
       break;
 
     case UsbcPortSinkUsb:
+      if (OfferAgain (P)) {
+        break;
+      }
+
       There = Fusb302SinkPresent (&P->Port->Fusb302, &Busy);
       if (Busy) {
         break;
@@ -555,14 +763,26 @@ UsbcDpExitBootServices (
       // starts from a reset chip and an unpowered port, and powers a sink
       // it finds itself.
       //
-      if (P->Port->VbusGet ()) {
+      // Without one (VbusForOs) VBUS goes on instead.
+      //
+      if (P->Port->VbusForOs) {
+        P->Port->VbusSet (TRUE);
+      } else if (P->Port->VbusGet ()) {
         P->Port->VbusSet (FALSE);
       }
 
-      DEBUG ((DEBUG_INFO, "UsbcDp: ExitBootServices: port idle, FUSB302 reset, VBUS off\n"));
+      DEBUG ((
+        DEBUG_INFO,
+        "UsbcDp: ExitBootServices: port idle, FUSB302 reset, VBUS %a\n",
+        P->Port->VbusForOs ? "on" : "off"
+        ));
       break;
 
     default:
+      if (P->CutUntil != 0) {
+        P->Port->VbusSet (TRUE);
+      }
+
       UsbDpPhySetHpd (P->Id, USBDP_PHY_HPD_RELEASED);
       DEBUG ((DEBUG_INFO, "UsbcDp: ExitBootServices: port %a, left as it is\n", StateName (P->State)));
       break;
@@ -583,7 +803,26 @@ UsbcDpInit (
  #endif
 
   P = &mUsbc;
-  if (!FixedPcdGetBool (PcdUsbcDpSupported) || (PcdGet8 (PcdUsbcDp) == 0) || (P->Port != NULL)) {
+  if (!FixedPcdGetBool (PcdUsbcDpSupported) || (P->Port != NULL)) {
+    return EFI_UNSUPPORTED;
+  }
+
+  if (PcdGet8 (PcdUsbcDp) == 0) {
+    CONST USBC_PORT  *Port;
+
+    //
+    // Off in setup: the fixed lane mapping, and on a board that leaves VBUS
+    // to this code, the port always powered.
+    //
+    Port = UsbcPortGet (Id);
+    if ((Port != NULL) && Port->VbusForOs) {
+      if (Port->Init != NULL) {
+        Port->Init ();
+      }
+
+      Port->VbusSet (TRUE);
+    }
+
     return EFI_UNSUPPORTED;
   }
 
@@ -601,7 +840,7 @@ UsbcDpInit (
  #if !defined (MDEPKG_NDEBUG)
   BootStart = GetTimeInNanoSecond (GetPerformanceCounter ());
  #endif
-  Attach (P, TRUE);
+  Attach (P, BootKeepWaiting);
  #if !defined (MDEPKG_NDEBUG)
   DEBUG ((
     DEBUG_WARN,
@@ -614,6 +853,10 @@ UsbcDpInit (
   if (P->State == UsbcPortOff) {
     DEBUG ((DEBUG_ERROR, "UsbcDp: %a: FUSB302 not usable (%a), fixed lane mapping\n",
             P->Port->Fusb302.Name, Fusb302PartnerName (P->Probe.Partner)));
+    if (P->Port->VbusForOs) {
+      P->Port->VbusSet (TRUE);
+    }
+
     P->Port = NULL;
     return EFI_UNSUPPORTED;
   }

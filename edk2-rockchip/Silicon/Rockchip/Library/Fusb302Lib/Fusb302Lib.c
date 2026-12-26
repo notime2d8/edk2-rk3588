@@ -678,3 +678,32 @@ Fusb302SinkPresent (
   Fusb302BusClose (Bus, &Saved);
   return Ok && ((St0 & FUSB302_STATUS0_COMP) == 0);
 }
+
+BOOLEAN
+EFIAPI
+Fusb302RegTransfer (
+  IN     CONST FUSB302_BUS  *Bus,
+  IN     BOOLEAN            Write,
+  IN     UINT8              Reg,
+  IN OUT UINT8              *Data,
+  IN     UINTN              Len,
+  OUT    BOOLEAN            *Busy
+  )
+{
+  FUSB302_BUS_SAVED  Saved;
+  BOOLEAN            Ok;
+
+  *Busy = !Fusb302BusOpen (Bus, FUSB302_I2C_HZ_PD, &Saved);
+  if (*Busy) {
+    return FALSE;
+  }
+
+  if (Write) {
+    Ok = Fusb302RegWriteBurst (Bus->I2cBase, Reg, Data, Len);
+  } else {
+    Ok = Fusb302RegReadBurst (Bus->I2cBase, Reg, Data, Len);
+  }
+
+  Fusb302BusClose (Bus, &Saved);
+  return Ok;
+}
