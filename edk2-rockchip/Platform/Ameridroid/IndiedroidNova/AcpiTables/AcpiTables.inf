@@ -25,6 +25,31 @@
 
 [Sources]
   Dsdt.asl
+  Fan.asl
+  # 40-pin header GPIO SSDT, installed only when "Header GPIO for Apps" is on
+  # (PcdAcpiHeaderGpio)
+  HeaderGpio.asl
+  # NPU SSDT, installed only when "NPU (experimental)" is on (PcdAcpiNpu)
+  $(RK_COMMON_ACPI_DIR)/Npu.asl
+  # Video decoder SSDT, installed only when "Video decoder (experimental)"
+  # is on (PcdAcpiVdec)
+  $(RK_COMMON_ACPI_DIR)/Vdec.asl
+  # Video encoder SSDT, installed only when "Video encoder (experimental)"
+  # is on (PcdAcpiVenc)
+  $(RK_COMMON_ACPI_DIR)/Venc.asl
+  # CPU DVFS SSDT and PCCT, installed only when "CPU Frequency Scaling" is
+  # on (PcdAcpiCpuDvfs) and BL31 serves them
+  $(RK_COMMON_ACPI_DIR)/Cppc.asl
+  $(RK_COMMON_ACPI_DIR)/Pcct.aslc
+  # GPU and NPU speed for the OS, installed when BL31 serves it
+  # (PcdOsGpuRk806Id)
+  $(RK_COMMON_ACPI_DIR)/Perf.asl
+  # The power key, installed when BL31 can read it (PcdAcpiPowerKeySupported)
+  $(RK_COMMON_ACPI_DIR)/PowerKey.asl
+  # CPU idle states SSDT, installed with "Modern Standby (sleep)" or "CPU Idle
+  # States" on when Cppc.asl is not; CSRT timer for core power-down
+  $(RK_COMMON_ACPI_DIR)/CpuIdle.asl
+  $(RK_COMMON_ACPI_DIR)/Csrt.aslc
   $(RK_COMMON_ACPI_DIR)/Madt.aslc
   $(RK_COMMON_ACPI_DIR)/Fadt.aslc
   $(RK_COMMON_ACPI_DIR)/Gtdt.aslc
@@ -53,6 +78,11 @@
   gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase
   gRK3588TokenSpaceGuid.PcdI2S0Supported
   gRK3588TokenSpaceGuid.PcdI2S1Supported
+  gRockchipTokenSpaceGuid.PcdI2cRuntimeHwLockAddress
   gRockchipTokenSpaceGuid.PcdRkMtlMailBoxBase
   gRockchipTokenSpaceGuid.PcdRkMtlMailBoxSize
   gRockchipTokenSpaceGuid.PcdRkSdmmcCardDetectBroken
+  gRK3588TokenSpaceGuid.PcdAcpiCpuDvfsDiag
+  gRK3588TokenSpaceGuid.PcdHdmiAudioPreset
+  gRK3588TokenSpaceGuid.PcdDp0AudioSupported
+  gRK3588TokenSpaceGuid.PcdHdmiRxSupported

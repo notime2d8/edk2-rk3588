@@ -1,0 +1,54 @@
+#/** @file
+#
+#  The Indiedroid Nova's FUSB302 for the Windows USB-C driver: register
+#  transfers on I2C6 through synthetic UEFI variables (NovaUsbcI2c.h).
+#
+#  Copyright (c) 2026, Notime2d8
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+#
+#**/
+
+[Defines]
+  INF_VERSION                    = 0x00010019
+  BASE_NAME                      = NovaUsbcRuntimeDxe
+  FILE_GUID                      = 41b7d3c8-6e25-4f9a-9d10-c3a8527e6fb4
+  MODULE_TYPE                    = DXE_RUNTIME_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = NovaUsbcRuntimeInitialize
+
+[Sources]
+  NovaUsbcRuntimeDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  Silicon/Rockchip/RockchipPkg.dec
+  Silicon/Rockchip/RK3588/RK3588.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  Fusb302Lib
+  IoLib
+  PcdLib
+  SynchronizationLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+  UefiRuntimeLib
+  UefiRuntimeServicesTableLib
+
+[FixedPcd]
+  gRockchipTokenSpaceGuid.PcdI2cClockFrequency
+
+[Guids]
+  gEfiEventVirtualAddressChangeGuid
+
+[Protocols]
+  gRockchipI2cMasterProtocolGuid
+
+[Depex]
+  gEfiVariableArchProtocolGuid
