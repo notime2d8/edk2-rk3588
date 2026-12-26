@@ -309,6 +309,11 @@ function _build(){
 
         pushd arm-trusted-firmware
 
+        # libfdt is a submodule of TF-A since 2.16
+        if [ ! -f contrib/dtc/libfdt/Makefile.libfdt ]; then
+            git submodule update --init contrib/dtc || _error "arm-trusted-firmware/contrib/dtc not found"
+        fi
+
         if [ ${RELEASE_TYPE} == "DEBUG" ]; then
             DEBUG=1
         else
@@ -330,9 +335,10 @@ function _build(){
     # DEBUG_REPORT_ENABLE) and
     # the setup UI patches of edk2-ui-patches (zh-Hans strings of the stock
     # menus, mouse clicks in the menus, Shut Down on the front page, ...).
-    # These patches are applied after, and reset, edk2-patches; there are
-    # none of those at the moment. Without --extras, an edk2 tree left
-    # patched by an earlier --extras build is reset to its pin.
+    # These patches are applied after, and reset, edk2-patches, so a patch
+    # of edk2-patches has a link in edk2-ui-patches as well. Without
+    # --extras, an edk2 tree left patched by an earlier --extras build is
+    # reset to its pin.
     #
     EXTRAS_EDK2_FLAGS=""
     if ${EXTRAS}; then
@@ -372,6 +378,7 @@ function _build(){
         -t "${TOOLCHAIN}" \
         -p "${ROOTDIR}/${DSC_FILE}" \
         -b "${RELEASE_TYPE}" \
+        -D SOURCE_ROOT="${ROOTDIR}" \
         -D FIRMWARE_VER="${GIT_COMMIT}" \
         -D NETWORK_ALLOW_HTTP_CONNECTIONS=TRUE \
         -D NETWORK_ISCSI_ENABLE=TRUE \

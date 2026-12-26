@@ -1,0 +1,250 @@
+From 41136799a6fa1e9fd7da19638a18129de1bf1070 Mon Sep 17 00:00:00 2001
+From: Notime2d8 <notime2d8@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 15:23:47 -0600
+Subject: [PATCH] feat(rk3588): the RK806's power key for an OS without a PMIC
+ driver
+
+BL31 changes voltages over the RK806's SPI bus while the OS runs, so an
+OS that relies on it for that must not use the bus itself. The power key
+is on the same chip. RK_SIP_POWER_KEY reads its level and reads, masks
+and clears its interrupt under the lock the voltages use, and gives
+access to no other register.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ plat/rockchip/common/drivers/rk806/rk806.c    | 83 +++++++++++++++++++
+ plat/rockchip/common/drivers/rk806/rk806.h    |  7 ++
+ .../common/include/rockchip_sip_svc.h         |  3 +
+ .../rk3588_reference_pmic/scmi/rk3588_voltd.c | 26 ++++++
+ .../rk3588/drivers/cppc/rk3588_cppc.h         | 10 +++
+ plat/rockchip/rk3588/plat_sip_calls.c         | 16 ++++
+ 6 files changed, 145 insertions(+)
+
+diff --git a/plat/rockchip/common/drivers/rk806/rk806.c b/plat/rockchip/common/drivers/rk806/rk806.c
+index 34b45f7..2451525 100644
+--- a/plat/rockchip/common/drivers/rk806/rk806.c
++++ b/plat/rockchip/common/drivers/rk806/rk806.c
+@@ -407,6 +407,89 @@ int rk806_regulator_set_state(struct rk806_regulator *dev, uint32_t reg_id, bool
+ 	return ret;
+ }
+ 
++/*
++ * The board's power key is on the PMIC's PWRON pin.  An OS that has no RK806
++ * driver of its own reads it through these, so that it never uses the bus
++ * while a voltage is being set.
++ */
++int rk806_power_key_probe(struct rk806_regulator *dev)
++{
++	uint8_t name = 0, ver = 0;
++	int ret;
++
++	spin_lock(&rk806_lock);
++	ret = pmic_reg_read(dev, 0, RK806_CHIP_NAME, &name);
++	if (ret == 0) {
++		ret = pmic_reg_read(dev, 0, RK806_CHIP_VER, &ver);
++	}
++	spin_unlock(&rk806_lock);
++
++	if (ret != 0) {
++		return ret;
++	}
++
++	/* 0x806x */
++	return (name == 0x80 && (ver & 0xf0) == 0x60) ? 0 : -ENODEV;
++}
++
++int rk806_power_key_read(struct rk806_regulator *dev, uint32_t reg, uint8_t *val)
++{
++	int ret;
++
++	switch (reg) {
++	case RK806_SYS_STS:
++	case RK806_PWRON_KEY:
++	case RK806_INT_STS0:
++	case RK806_INT_MSK0:
++	case RK806_INT_STS1:
++	case RK806_INT_MSK1:
++	case RK806_GPIO_INT_CONFIG:
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	spin_lock(&rk806_lock);
++	ret = pmic_reg_read(dev, 0, reg, val);
++	spin_unlock(&rk806_lock);
++
++	return ret;
++}
++
++int rk806_power_key_write(struct rk806_regulator *dev, uint32_t reg, uint8_t val)
++{
++	uint8_t old;
++	int ret = 0;
++
++	spin_lock(&rk806_lock);
++
++	switch (reg) {
++	case RK806_INT_STS0:
++	case RK806_INT_MSK0:
++	case RK806_INT_STS1:
++	case RK806_INT_MSK1:
++		break;
++	case RK806_GPIO_INT_CONFIG:
++		/* Only the interrupt's polarity */
++		ret = pmic_reg_read(dev, 0, reg, &old);
++		if (ret == 0 && ((old ^ val) & ~RK806_INT_POL_MSK) != 0) {
++			ret = -EINVAL;
++		}
++		break;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++
++	if (ret == 0) {
++		ret = pmic_reg_write(dev, 0, reg, &val);
++	}
++
++	spin_unlock(&rk806_lock);
++
++	return ret;
++}
++
+ static void rk806_spi_config(struct rk806_regulator *dev)
+ {
+ 	struct rk_spi_controller *spi = dev->spi;
+diff --git a/plat/rockchip/common/drivers/rk806/rk806.h b/plat/rockchip/common/drivers/rk806/rk806.h
+index c17e7a8..7a76306 100644
+--- a/plat/rockchip/common/drivers/rk806/rk806.h
++++ b/plat/rockchip/common/drivers/rk806/rk806.h
+@@ -50,6 +50,7 @@
+ 
+ #define RK806_CHIP_NAME			0x5A
+ #define RK806_CHIP_VER			0x5B
++#define RK806_SYS_STS			0x5D
+ 
+ #define RK806_CMD_READ			0
+ #define RK806_CMD_WRITE			BIT(7)
+@@ -66,6 +67,7 @@
+ #define RK806_INT_STS1			0x79
+ #define RK806_INT_MSK1			0x7A
+ #define RK806_GPIO_INT_CONFIG		0x7B
++#define RK806_INT_POL_MSK		BIT(1)
+ #define RK806_IRQ_PWRON_FALL_MSK	BIT(0)
+ #define RK806_IRQ_PWRON_RISE_MSK	BIT(1)
+ #define RK806_DEV_OFF			BIT(0)
+@@ -165,4 +167,9 @@ int rk806_init(struct rk806_regulator *instance, struct rk_spi_controller *spi);
+ int rk806_regulator_set_voltage(struct rk806_regulator *instance, uint32_t reg_id, uint32_t uvolt);
+ int rk806_regulator_set_state(struct rk806_regulator *dev, uint32_t reg_id, bool enable);
+ 
++/* The power key: its level, its interrupt and nothing else in the PMIC. */
++int rk806_power_key_probe(struct rk806_regulator *dev);
++int rk806_power_key_read(struct rk806_regulator *dev, uint32_t reg, uint8_t *val);
++int rk806_power_key_write(struct rk806_regulator *dev, uint32_t reg, uint8_t val);
++
+ #endif /* RK_806_H */
+diff --git a/plat/rockchip/common/include/rockchip_sip_svc.h b/plat/rockchip/common/include/rockchip_sip_svc.h
+index ee1dbde..a58c788 100644
+--- a/plat/rockchip/common/include/rockchip_sip_svc.h
++++ b/plat/rockchip/common/include/rockchip_sip_svc.h
+@@ -36,6 +36,9 @@
+ #define RK_SIP_PERF_SET				0x82000035
+ #define RK_SIP_PERF_GET				0x82000036
+ 
++/* RK3588: the power key on the RK806, for an OS without a driver for the PMIC */
++#define RK_SIP_POWER_KEY			0x82000037
++
+ /* rockchip SiP Service Calls version numbers */
+ #define RK_SIP_SVC_VERSION_MAJOR	0x1
+ #define RK_SIP_SVC_VERSION_MINOR	0x0
+diff --git a/plat/rockchip/rk3588/boards/rk3588_reference_pmic/scmi/rk3588_voltd.c b/plat/rockchip/rk3588/boards/rk3588_reference_pmic/scmi/rk3588_voltd.c
+index 49b459f..19e9558 100644
+--- a/plat/rockchip/rk3588/boards/rk3588_reference_pmic/scmi/rk3588_voltd.c
++++ b/plat/rockchip/rk3588/boards/rk3588_reference_pmic/scmi/rk3588_voltd.c
+@@ -92,3 +92,29 @@ int rk3588_board_rk806_set_voltage(uint32_t reg_id, uint32_t microvolts)
+ {
+ 	return rk806_regulator_set_voltage(&rk806_instance, reg_id, microvolts);
+ }
++
++int rk3588_board_power_key(uint32_t op, uint32_t reg, uint32_t val, uint32_t *out)
++{
++	uint8_t byte = 0;
++	int ret;
++
++	switch (op) {
++	case RK3588_POWER_KEY_PROBE:
++		ret = rk806_power_key_probe(&rk806_instance);
++		break;
++	case RK3588_POWER_KEY_READ:
++		ret = rk806_power_key_read(&rk806_instance, reg, &byte);
++		break;
++	case RK3588_POWER_KEY_WRITE:
++		if (val > UINT8_MAX) {
++			return -EINVAL;
++		}
++		ret = rk806_power_key_write(&rk806_instance, reg, val);
++		break;
++	default:
++		return -EINVAL;
++	}
++	*out = byte;
++
++	return ret;
++}
+diff --git a/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.h b/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.h
+index 1095ea8..9bd3f4d 100644
+--- a/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.h
++++ b/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.h
+@@ -54,4 +54,14 @@ int rk3588_cpu_heat_get(uint32_t *little, uint32_t *big, uint32_t *celsius);
+ /* Board hook: set an RK806 regulator, serialised with every other user. */
+ int rk3588_board_rk806_set_voltage(uint32_t reg_id, uint32_t microvolts);
+ 
++/*
++ * Board hook behind RK_SIP_POWER_KEY: x1 one of these, x2 the RK806 register
++ * (only those of the power key and its interrupt), x3 the value to write.
++ * Returns 0 or an RK_SIP_E_* error, then the value read.
++ */
++#define RK3588_POWER_KEY_PROBE	0U
++#define RK3588_POWER_KEY_READ	1U
++#define RK3588_POWER_KEY_WRITE	2U
++int rk3588_board_power_key(uint32_t op, uint32_t reg, uint32_t val, uint32_t *out);
++
+ #endif /* RK3588_CPPC_H */
+diff --git a/plat/rockchip/rk3588/plat_sip_calls.c b/plat/rockchip/rk3588/plat_sip_calls.c
+index acf6aab..efbfa4f 100644
+--- a/plat/rockchip/rk3588/plat_sip_calls.c
++++ b/plat/rockchip/rk3588/plat_sip_calls.c
+@@ -4,6 +4,8 @@
+  * SPDX-License-Identifier: BSD-3-Clause
+  */
+ 
++#include <errno.h>
++
+ #include <common/debug.h>
+ #include <common/runtime_svc.h>
+ #include <drivers/scmi-msg.h>
+@@ -111,6 +113,20 @@ uintptr_t rockchip_plat_sip_handler(uint32_t smc_fid,
+ 		}
+ 		SMC_RET4(handle, ret, set_mhz, now_mhz, uv);
+ 	}
++
++	case RK_SIP_POWER_KEY: {
++		uint32_t val = 0U;
++		int ret;
++
++		ret = rk3588_board_power_key(x1, x2, x3, &val);
++		if (ret == -EINVAL) {
++			SMC_RET1(handle, RK_SIP_E_INVALID_PARAM);
++		}
++		if (ret != 0) {
++			SMC_RET1(handle, RK_SIP_E_DEVICE_ERROR);
++		}
++		SMC_RET2(handle, RK_SIP_E_SUCCESS, val);
++	}
+ #endif
+ 
+ 	default:
+-- 
+2.53.0
+

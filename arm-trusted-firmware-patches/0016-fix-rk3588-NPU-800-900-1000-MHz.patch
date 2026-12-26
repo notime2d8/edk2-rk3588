@@ -1,0 +1,333 @@
+fix(rk3588): the NPU's 800, 900 and 1000 MHz from its ring
+
+NPU GRF 0x24 reads 0; the vendor device tree's rockchip,pvtm-offset is 0x50.
+With a rate to measure, RK_SIP_PERF_SET offers the NPU the rates of its
+PVTPLL that its fixed supply allows, with the vendor kernel's memory read
+margin, 1100 us before each read and two reads that agree. The firmware can
+say later that the supply ended lower. Not run on hardware yet.
+
+diff -u --recursive -N a/plat/rockchip/rk3588/drivers/perf/rk3588_perf.c b/plat/rockchip/rk3588/drivers/perf/rk3588_perf.c
+--- a/plat/rockchip/rk3588/drivers/perf/rk3588_perf.c	2026-12-23 13:43:56.781905858 -0600
++++ b/plat/rockchip/rk3588/drivers/perf/rk3588_perf.c	2026-12-23 13:54:57.843410116 -0600
+@@ -19,8 +19,10 @@
+  * ran 864 and 970 MHz on an Indiedroid Nova.  Here the ring is made longer
+  * until it measures no more than was asked for, before the GPU gets it.
+  *
+- * The NPU stops at 750 MHz: its PVTPLL measures 0 MHz on the same board, and
+- * no PLL it can use divides to more without going past 900.
++ * The NPU has the same choice, with its own ring.  Its rate is counted at
++ * NPU GRF 0x50 (the vendor kernel's rockchip,pvtm-offset); TF-A's table says
++ * 0x24, which reads 0.  Its supply does not move, so the ring gets the memory
++ * read margin the vendor kernel sets for that voltage before it is used.
+  *
+  * The GPU's supply never goes below what the firmware set at boot: the OS's
+  * graphics driver puts the GPU back on its own 750 MHz whenever it restarts,
+@@ -64,18 +66,38 @@
+ 
+ /* GRF registers, as rk3588_clk.c reads them */
+ #define PERF_GPU_PVTPLL_STATUS	(GPUGRF_BASE + 0x18U)
+-#define PERF_GPU_PVTPLL_CON0_L	(GPUGRF_BASE + 0x00U)
+-#define PERF_GPU_PVTPLL_CON0_H	(GPUGRF_BASE + 0x04U)
+-#define PERF_GPU_PVTPLL_CON1	(GPUGRF_BASE + 0x08U)
+-#define PERF_GPU_PVTPLL_CON2	(GPUGRF_BASE + 0x0cU)
++#define PERF_GPU_PVTPLL		(GPUGRF_BASE + 0x00U)
++#define PERF_NPU_PVTPLL_STATUS	(NPUGRF_BASE + 0x50U)
++#define PERF_NPU_PVTPLL		(NPUGRF_BASE + 0x0cU)
++/* from the ring's first register */
++#define PERF_PVTPLL_CON0_L	0x00U
++#define PERF_PVTPLL_CON0_H	0x04U
++#define PERF_PVTPLL_CON1	0x08U
++#define PERF_PVTPLL_CON2	0x0cU
++
++/* Memory read margin, [4:2] of three NPU GRF registers (rknpu_devfreq.c) */
++#define PERF_NPU_MARGIN(i)	(NPUGRF_BASE + 4U * (i))
++#define PERF_NPU_MARGIN_REGS	3U
++#define PERF_NPU_MARGIN_SHIFT	2U
++#define PERF_NPU_MARGIN_MASK	(0x7U << PERF_NPU_MARGIN_SHIFT)
++/* CLKGATE_CON(29): pclk_npu_root and pclk_npu_grf, 1 = off */
++#define PERF_NPU_GRF_GATE_REG	(CRU_BASE + 0x800U + 29U * 4U)
++#define PERF_NPU_GRF_GATES	(WMSK_BIT(4) | WMSK_BIT(13))
+ 
+-/* The ring: TF-A's shortest length for the GPU, and the register's limit */
++/* The ring: TF-A's shortest length for both, and the register's limit */
+ #define PERF_RING_SHORTEST	12U
+ #define PERF_RING_LONGEST	0x3fU
+ /* It speeds up a little as the chip cools */
+ #define PERF_RING_SPARE_MHZ	8U
+ /* The rate is counted over 1 us */
+ #define PERF_RING_MEASURE_US	5U
++/*
++ * The NPU's count at 0x50: rockchip,pvtm-sample-time.  Read earlier it may
++ * still be the last setting's.  Two reads this far apart must agree.
++ */
++#define PERF_NPU_MEASURE_US	1100U
++#define PERF_NPU_AGREE_MHZ	10U
++#define PERF_NPU_TRIES		3U
+ /* A supply going down is drained by the load alone */
+ #define PERF_DRAIN_US		200U
+ 
+@@ -100,6 +122,7 @@
+ 	{ 750, 750000, PERF_MUX_CPLL, 2 },	/* 750 */
+ 	{ 800, 750000, PERF_PVTPLL, 0 },
+ 	{ 900, 800000, PERF_PVTPLL, 0 },
++	{ 1000, 850000, PERF_PVTPLL, 0 },	/* the NPU alone */
+ };
+ 
+ #define PERF_OPP_PARK	2U
+@@ -113,10 +136,12 @@
+ 	/* 1 = on the PVTPLL */
+ 	uintptr_t pvt_reg;
+ 	uint32_t pvt_bit;
+-	bool has_ring;
++	uintptr_t ring;
++	uintptr_t ring_status;
+ 
+ 	bool offered;
+-	bool fixed_uv;
++	bool fixed_uv;		/* the NPU */
++	uint32_t max_mhz;
+ 	uint32_t uv_floor;
+ 	uint32_t uv;
+ 	uint32_t set_mhz;
+@@ -128,20 +153,24 @@
+ 		.sel_reg = CRU_BASE + CRU_CLKSEL_CON(158),
+ 		.mux_shift = 5, .div_shift = 0,
+ 		.pvt_reg = CRU_BASE + CRU_CLKSEL_CON(158), .pvt_bit = 14,
+-		.has_ring = true,
++		.ring = PERF_GPU_PVTPLL, .ring_status = PERF_GPU_PVTPLL_STATUS,
++		.max_mhz = 900U,
+ 	},
+ 	{
+ 		.repair_bit = BIT_32(2),
+ 		.sel_reg = CRU_BASE + CRU_CLKSEL_CON(73),
+ 		.mux_shift = 7, .div_shift = 2,
+ 		.pvt_reg = CRU_BASE + CRU_CLKSEL_CON(74), .pvt_bit = 0,
++		.ring = PERF_NPU_PVTPLL, .ring_status = PERF_NPU_PVTPLL_STATUS,
+ 		.fixed_uv = true,
++		.max_mhz = 1000U,
+ 	},
+ };
+ 
+ static spinlock_t perf_lock;
+ static bool perf_enabled;
+ static uint32_t perf_rail[2];
++static uint32_t perf_npu_limit_uv = UINT32_MAX;
+ 
+ static bool perf_powered(const struct perf_domain *d)
+ {
+@@ -154,9 +183,9 @@
+ }
+ 
+ /* [13:0] the ring's rate in MHz */
+-static uint32_t perf_ring_mhz(void)
++static uint32_t perf_ring_mhz(const struct perf_domain *d)
+ {
+-	return mmio_read_32(PERF_GPU_PVTPLL_STATUS) & 0x3fffU;
++	return mmio_read_32(d->ring_status) & 0x3fffU;
+ }
+ 
+ static uint32_t perf_now_mhz(const struct perf_domain *d)
+@@ -164,7 +193,7 @@
+ 	uint32_t sel, div;
+ 
+ 	if (perf_on_pvtpll(d)) {
+-		return d->has_ring ? perf_ring_mhz() : 0U;
++		return perf_ring_mhz(d);
+ 	}
+ 
+ 	sel = mmio_read_32(d->sel_reg);
+@@ -204,32 +233,106 @@
+ }
+ 
+ /*
+- * To the ring, at the supply it will run with.  The GPU is on a PLL
++ * The NPU's memory read margin for its supply, the vendor kernel's
++ * volt-mem-read-margin.  Its registers have no write mask.
++ */
++static int perf_npu_margin(uint32_t uv)
++{
++	uint32_t margin = (uv >= 855000U) ? 1U : (uv >= 765000U) ? 2U : 3U;
++	uint32_t i, val;
++
++	for (i = 0U; i < PERF_NPU_MARGIN_REGS; i++) {
++		val = mmio_read_32(PERF_NPU_MARGIN(i)) & ~PERF_NPU_MARGIN_MASK;
++		val |= margin << PERF_NPU_MARGIN_SHIFT;
++		mmio_write_32(PERF_NPU_MARGIN(i), val);
++		if ((mmio_read_32(PERF_NPU_MARGIN(i)) & PERF_NPU_MARGIN_MASK) !=
++		    (margin << PERF_NPU_MARGIN_SHIFT)) {
++			return -EIO;
++		}
++	}
++
++	return 0;
++}
++
++/* The rate of a ring just started or changed; 0: it cannot be trusted */
++static uint32_t perf_ring_count(const struct perf_domain *d)
++{
++	uint32_t a, b, i;
++
++	if (!d->fixed_uv) {
++		udelay(PERF_RING_MEASURE_US);
++		a = perf_ring_mhz(d);
++		udelay(PERF_RING_MEASURE_US);
++		b = perf_ring_mhz(d);
++		return (MIN(a, b) == 0U) ? 0U : MAX(a, b);
++	}
++
++	for (i = 0U; i < PERF_NPU_TRIES; i++) {
++		udelay(PERF_NPU_MEASURE_US);
++		a = perf_ring_mhz(d);
++		udelay(PERF_NPU_MEASURE_US);
++		b = perf_ring_mhz(d);
++		if (MIN(a, b) != 0U && MAX(a, b) - MIN(a, b) <= PERF_NPU_AGREE_MHZ) {
++			return MAX(a, b);
++		}
++	}
++
++	return 0U;
++}
++
++/*
++ * The next length to try.  The GPU's go one by one; the NPU's take over 2 ms
++ * each, so it goes to one short of where the rate should fit (it goes with
++ * 1 / (length + 5), measured on the GPU's), and one by one from there.
++ */
++static uint32_t perf_next_length(const struct perf_domain *d, uint32_t length,
++				 uint32_t now, uint32_t mhz)
++{
++	uint32_t fit;
++
++	if (!d->fixed_uv) {
++		return length + 1U;
++	}
++
++	fit = (length + 5U) * now / (mhz - PERF_RING_SPARE_MHZ);
++	return MAX(length + 1U, (fit > 6U) ? fit - 6U : 0U);
++}
++
++/*
++ * To the ring, at the supply it will run with.  The GPU or NPU is on a PLL
+  * meanwhile, so it never sees a rate that is too high.
+  */
+ static int perf_to_ring(const struct perf_domain *d, uint32_t mhz)
+ {
+ 	uint32_t length, now;
+ 
+-	mmio_write_32(PERF_GPU_PVTPLL_CON2, 0x00040000U);	/* gating interval */
+-	mmio_write_32(PERF_GPU_PVTPLL_CON0_L, BITS_WITH_WMASK(1U, 0x7U, 8));
+-	mmio_write_32(PERF_GPU_PVTPLL_CON1, 24U);		/* count for 1 us */
+-
+-	for (length = PERF_RING_SHORTEST; length <= PERF_RING_LONGEST; length++) {
+-		mmio_write_32(PERF_GPU_PVTPLL_CON0_H, BITS_WITH_WMASK(length, 0x3fU, 0));
+-		mmio_write_32(PERF_GPU_PVTPLL_CON0_L, BITS_WITH_WMASK(1U, 0x1U, 1));
+-		mmio_write_32(PERF_GPU_PVTPLL_CON0_L, BITS_WITH_WMASK(1U, 0x1U, 0));
+-		udelay(PERF_RING_MEASURE_US);
+-		now = perf_ring_mhz();
+-		udelay(PERF_RING_MEASURE_US);
+-		now = MIN(now, perf_ring_mhz()) == 0U ? 0U : MAX(now, perf_ring_mhz());
++	mmio_write_32(d->ring + PERF_PVTPLL_CON2, 0x00040000U);	/* gating interval */
++	mmio_write_32(d->ring + PERF_PVTPLL_CON0_L, BITS_WITH_WMASK(1U, 0x7U, 8));
++	mmio_write_32(d->ring + PERF_PVTPLL_CON1, 24U);		/* count for 1 us */
++
++	for (length = PERF_RING_SHORTEST; length <= PERF_RING_LONGEST;
++	     length = perf_next_length(d, length, now, mhz)) {
++		mmio_write_32(d->ring + PERF_PVTPLL_CON0_H, BITS_WITH_WMASK(length, 0x3fU, 0));
++		mmio_write_32(d->ring + PERF_PVTPLL_CON0_L, BITS_WITH_WMASK(1U, 0x1U, 1));
++		mmio_write_32(d->ring + PERF_PVTPLL_CON0_L, BITS_WITH_WMASK(1U, 0x1U, 0));
++		now = perf_ring_count(d);
+ 		if (now == 0U) {
+ 			break;		/* it does not run */
+ 		}
+ 		if (now + PERF_RING_SPARE_MHZ <= mhz) {
+ 			mmio_write_32(d->pvt_reg, BIT_WITH_WMSK(d->pvt_bit));
+ 			udelay(1);
+-			return 0;
++			if (!d->fixed_uv) {
++				return 0;
++			}
++			/* and once more with the load on it */
++			now = perf_ring_count(d);
++			if (now != 0U && now <= mhz) {
++				return 0;
++			}
++			mmio_write_32(d->pvt_reg, WMSK_BIT(d->pvt_bit));
++			udelay(1);
++			break;
+ 		}
+ 	}
+ 
+@@ -291,8 +394,8 @@
+ 			opp = &perf_opps[i];
+ 		}
+ 	}
+-	if (opp == NULL || (d->fixed_uv && opp->uv > d->uv) ||
+-	    (opp->mux == PERF_PVTPLL && !d->has_ring)) {
++	if (opp == NULL || mhz > d->max_mhz ||
++	    (d->fixed_uv && opp->uv > d->uv)) {
+ 		return RK_SIP_E_INVALID_PARAM;
+ 	}
+ 
+@@ -303,13 +406,17 @@
+ 		ret = -EIO;
+ 		goto out;
+ 	}
++	if (d->fixed_uv && opp->mux == PERF_PVTPLL) {
++		/* ... and without its bus clock */
++		mmio_write_32(PERF_NPU_GRF_GATE_REG, PERF_NPU_GRF_GATES);
++	}
+ 
+ 	uv = d->fixed_uv ? d->uv : MAX(opp->uv, d->uv_floor);
+ 	if (opp->mux == PERF_PVTPLL) {
+ 		/* A PLL rate that any supply here allows, then the ring at its own. */
+ 		perf_to_pll(d, &perf_opps[PERF_OPP_PARK]);
+ 		d->set_mhz = perf_opps[PERF_OPP_PARK].mhz;
+-		ret = perf_set_supply(d, uv);
++		ret = d->fixed_uv ? perf_npu_margin(uv) : perf_set_supply(d, uv);
+ 		if (ret == 0) {
+ 			ret = perf_to_ring(d, mhz);
+ 		}
+@@ -364,9 +471,19 @@
+ int rk3588_perf_enable(uint32_t gpu_rail, uint32_t gpu_mem_rail,
+ 		       uint32_t gpu_uv, uint32_t npu_uv)
+ {
++	struct perf_domain *d = &perf_domains[1];
+ 	int ret = RK_SIP_E_INVALID_PARAM;
+ 
+ 	spin_lock(&perf_lock);
++	if (gpu_rail == RK3588_PERF_NO_RAIL) {
++		/* Before or after the call below: the NPU's supply is lower. */
++		d->uv = MIN(d->uv, npu_uv);
++		d->offered = d->offered && d->uv >= PERF_UV_MIN;
++		perf_npu_limit_uv = MIN(perf_npu_limit_uv, npu_uv);
++		spin_unlock(&perf_lock);
++		return RK_SIP_E_SUCCESS;
++	}
++	npu_uv = MIN(npu_uv, perf_npu_limit_uv);
+ 	if (!perf_enabled && perf_rail_ok(gpu_rail) &&
+ 	    (gpu_mem_rail == RK3588_PERF_NO_RAIL || perf_rail_ok(gpu_mem_rail)) &&
+ 	    gpu_uv >= PERF_UV_MIN && gpu_uv <= PERF_UV_MAX) {
+diff -u --recursive -N a/plat/rockchip/rk3588/drivers/perf/rk3588_perf.h b/plat/rockchip/rk3588/drivers/perf/rk3588_perf.h
+--- a/plat/rockchip/rk3588/drivers/perf/rk3588_perf.h	2026-12-23 13:54:57.842296052 -0600
++++ b/plat/rockchip/rk3588/drivers/perf/rk3588_perf.h	2026-12-23 13:54:57.843520630 -0600
+@@ -19,6 +19,8 @@
+  *       feeds both from x1
+  *   x3  the voltage the firmware set both to, uV: never less than this
+  *   x4  vdd_npu_s0 in uV, which stays as it is; 0: no NPU control
++ * With x1 RK3588_PERF_NO_RAIL, at any time: vdd_npu_s0 is only x4 uV, or 0:
++ * not known.  It can only lower what the other call says.
+  * RK_SIP_PERF_SET: x1 domain, x2 MHz (exactly an offered rate)
+  * RK_SIP_PERF_GET: x1 domain
+  *   Both return 0 or an RK_SIP_E_* error, then the rate last set in MHz (0:
+diff -u --recursive -N a/plat/rockchip/rk3588/drivers/scmi/rk3588_clk.c b/plat/rockchip/rk3588/drivers/scmi/rk3588_clk.c
+--- a/plat/rockchip/rk3588/drivers/scmi/rk3588_clk.c	2026-12-23 13:43:56.799575536 -0600
++++ b/plat/rockchip/rk3588/drivers/scmi/rk3588_clk.c	2026-12-23 13:43:56.804713395 -0600
+@@ -51,7 +51,7 @@
+ #define RK3588_NPU_PVTPLL_CON0_H	0x10
+ #define RK3588_NPU_PVTPLL_CON1		0x14
+ #define RK3588_NPU_PVTPLL_CON2		0x18
+-#define RK3588_NPU_PVTPLL_STATUS	0x24
++#define RK3588_NPU_PVTPLL_STATUS	0x50
+ #define RK3588_PVTPLL_MAX_LENGTH	0x3f
+ 
+ #define GPLL_RATE			1188000000

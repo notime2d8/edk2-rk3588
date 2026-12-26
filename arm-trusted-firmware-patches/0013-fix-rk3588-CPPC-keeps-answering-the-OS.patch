@@ -1,0 +1,166 @@
+fix(rk3588): CPPC keeps answering the OS
+
+The poll timer was given up for good when its status bit still read as set
+right after the clear; the OS then got no answer and the cores kept their
+last clock. Commands are quicker (no regulator read back) and a failed
+change is tried again.
+
+diff -u --recursive a/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.c b/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.c
+--- a/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.c	2026-12-23 08:59:53.199788563 -0600
++++ b/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.c	2026-12-23 08:59:53.200595652 -0600
+@@ -158,6 +158,9 @@
+ #define DIAG_DOORBELL		0x50U
+ #define DIAG_TICKS		0x54U	/* poll timer interrupts */
+ #define DIAG_POLLED		0x58U	/* commands found by the poll */
++#define DIAG_MAX_US		0x5cU	/* the longest command, us */
++#define DIAG_POLL_STOPS		0x60U	/* times the poll timer was given up */
++#define DIAG_ACK_RETRIES	0x64U	/* timer status still set after its clear */
+ 
+ /*
+  * Poll timer: NSTIMER0 channel 0 (Rockchip timer, 24 MHz, SPI 289), unused
+@@ -257,6 +260,7 @@
+ 	uint8_t vsel_mask;
+ 	uint32_t vsel_min;
+ 	uint32_t vsel_step;	/* 0 until probed */
++	int vsel_val;		/* the register as last written, -1 not known */
+ 	bool rail_broken;
+ 
+ 	uint32_t desired;	/* last request handled, MHz */
+@@ -347,14 +351,24 @@
+ 		return -ERANGE;
+ 	}
+ 
+-	ret = rk_i2c_read_reg(d->i2c_base, d->i2c_addr, d->vsel_reg, &val);
+-	if (ret != 0) {
+-		return ret;
++	/*
++	 * Read only when not known: nobody else writes it, and a read takes
++	 * longer than the write on the 100 kHz bus, time the OS waits.
++	 */
++	if (d->vsel_val >= 0) {
++		val = (uint8_t)d->vsel_val;
++	} else {
++		ret = rk_i2c_read_reg(d->i2c_base, d->i2c_addr, d->vsel_reg, &val);
++		if (ret != 0) {
++			return ret;
++		}
+ 	}
+ 
+ 	/* Keep the enable bit and anything else outside the selector. */
+ 	val = (uint8_t)((val & ~d->vsel_mask) | sel);
+-	return rk_i2c_write_reg(d->i2c_base, d->i2c_addr, d->vsel_reg, val);
++	ret = rk_i2c_write_reg(d->i2c_base, d->i2c_addr, d->vsel_reg, val);
++	d->vsel_val = (ret == 0) ? (int)val : -1;
++	return ret;
+ }
+ 
+ static int dom_set_voltage(struct cppc_domain *d, uint32_t uv)
+@@ -518,10 +532,11 @@
+ 			mmio_write_32(blk + DOM_LIMITED,
+ 				      mmio_read_32(blk + DOM_LIMITED) |
+ 				      PERF_LIMITED_DESIRED);
++			/* Tried again with the OS's next Write command. */
++			d->desired = UINT32_MAX;
++		} else {
++			d->desired = desired;
+ 		}
+-
+-		/* Retry a failed request only when the OS changes it. */
+-		d->desired = desired;
+ 		mmio_write_32(CPPC_DIAG_BASE + DIAG_DESIRED(i), desired);
+ 	}
+ }
+@@ -536,9 +551,12 @@
+ static bool cppc_service(bool polled)
+ {
+ 	uint16_t status = PCC_STATUS_COMPLETE;
++	uint64_t begin;
+ 	uint32_t cmd;
++	uint32_t us;
+ 
+ 	spin_lock(&cppc_lock);
++	begin = read_cntpct_el0();
+ 
+ 	/* Drop any stale copy before reading what the OS wrote. */
+ 	flush_dcache_range(CPPC_PCC_BASE, CPPC_PCC_SIZE);
+@@ -599,6 +617,10 @@
+ 	dsbsy();
+ 
+ 	cppc_last_cmd_cnt = read_cntpct_el0();
++	us = (uint32_t)((cppc_last_cmd_cnt - begin) / 24U);
++	if (us > mmio_read_32(CPPC_DIAG_BASE + DIAG_MAX_US)) {
++		mmio_write_32(CPPC_DIAG_BASE + DIAG_MAX_US, us);
++	}
+ 	spin_unlock(&cppc_lock);
+ 	return true;
+ }
+@@ -624,26 +646,53 @@
+ 	NOTICE("CPPC: poll timer stopped: %s\n", why);
+ }
+ 
++/*
++ * The status bit is cleared in the timer's 24 MHz domain, so a read right
++ * after the write can still see it set.
++ */
++static bool cppc_poll_ack(void)
++{
++	uint32_t i;
++
++	for (i = 0U; i < 50U; i++) {
++		mmio_write_32(CPPC_POLL_TIMER + RK_TIMER_INT_STATUS, 1U);
++		dsbsy();
++		if ((mmio_read_32(CPPC_POLL_TIMER + RK_TIMER_INT_STATUS) & 1U) == 0U) {
++			return true;
++		}
++		diag_inc(DIAG_ACK_RETRIES);
++		udelay(1);
++	}
++
++	return false;
++}
++
+ void rk3588_cppc_poll_tick(void)
+ {
+ 	static uint64_t last;
+ 	static uint32_t fast;
++	static uint32_t stuck;
+ 	uint64_t now = read_cntpct_el0();
+ 
+-	mmio_write_32(CPPC_POLL_TIMER + RK_TIMER_INT_STATUS, 1U);
+-	dsbsy();
+-
+ 	/*
+ 	 * Never let a timer that does not behave flood EL3: a status that
+-	 * will not clear, or ticks far closer together than 500 us, stops it
+-	 * (the doorbell path still works without it).
++	 * will not clear a hundred times in a row, or ticks far closer
++	 * together than 500 us, stops it.  Not on the first odd reading:
++	 * without the poll the OS gets no answer any more and every core
++	 * stays at the clock it had.
+ 	 */
+-	if ((mmio_read_32(CPPC_POLL_TIMER + RK_TIMER_INT_STATUS) & 1U) != 0U) {
+-		cppc_poll_stop("interrupt status does not clear");
+-		return;
++	if (!cppc_poll_ack()) {
++		if (++stuck > 100U) {
++			diag_inc(DIAG_POLL_STOPS);
++			cppc_poll_stop("interrupt status does not clear");
++			return;
++		}
++	} else {
++		stuck = 0U;
+ 	}
+ 	if ((now - last) < 2400U) {	/* < 100 us */
+ 		if (++fast > 1000U) {
++			diag_inc(DIAG_POLL_STOPS);
+ 			cppc_poll_stop("ticking too fast");
+ 			return;
+ 		}
+@@ -735,6 +784,7 @@
+ 				d->cur_mhz = (uint32_t)(clk->clk_ops->get_rate(clk) / MHZ);
+ 			}
+ 			d->cur_uv = 0;
++			d->vsel_val = -1;
+ 			/* None applied yet: the OS's first request always is. */
+ 			d->desired = UINT32_MAX;
+ 			mmio_write_32(DOM_BLOCK(i) + DOM_DESIRED, dom_nominal(d));
