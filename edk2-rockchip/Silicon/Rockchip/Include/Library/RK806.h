@@ -209,4 +209,15 @@ RK806PinSetFunction (
   IN UINT8  Function
   );
 
+//
+// Read one RK806 register.  Cs is the chip select: 0 for the master
+// (single-PMIC boards), 1 for the slave.
+//
+RETURN_STATUS
+RK806RegRead (
+  IN  UINT8  Cs,
+  IN  UINT8  Reg,
+  OUT UINT8  *Value
+  );
+
 #endif

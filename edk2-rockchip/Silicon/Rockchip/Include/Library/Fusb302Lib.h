@@ -158,10 +158,6 @@ typedef enum {
   Fusb302DpStepConfigured    // DP Configure ACKed: the partner's mux is set
 } FUSB302_DP_STEP;
 
-typedef VOID (EFIAPI *FUSB302_VBUS_SET)(
-  IN BOOLEAN  On
-  );
-
 typedef struct {
   FUSB302_DP_STEP    Step;
   BOOLEAN            Configured;   // Step == Fusb302DpStepConfigured
@@ -170,9 +166,10 @@ typedef struct {
   UINT32             DpLanes;      // 2 for pin D, 4 for C and E, 0 if not configured
   BOOLEAN            Hpd;          // HPD_State from DP Status or an Attention
   BOOLEAN            Vconn;        // VCONN turned on (Ra on the other line)
-  BOOLEAN            VbusCycled;   // VBUS was switched off and on again
+  BOOLEAN            Answered;     // the last VDM got an ACK or NAK: asking again changes nothing
   UINT32             CapsSent;     // Source_Capabilities transmissions
   UINT32             CapsAcked;    // ... of them acknowledged with GoodCRC
+  UINT32             HardResets;   // from the partner, while we talked to it
   UINT32             IdHeader;     // Discover Identity's ID header VDO
   UINT32             ModeVdo;      // the DisplayPort capabilities VDO used
   UINT32             StatusVdo;    // the partner's last DP Status
@@ -198,33 +195,61 @@ typedef struct {
 #define FUSB302_DP_EVENT_I2C_ERROR    BIT5
 
 /**
+  Asked between two rounds of offering our capabilities to a partner that
+  is not in DisplayPort Alt Mode yet.
+
+  @retval TRUE   Go on.
+  @retval FALSE  That was enough.
+**/
+typedef BOOLEAN (EFIAPI *FUSB302_KEEP_WAITING)(
+  IN CONST FUSB302_DP  *Dp
+  );
+
+/**
   Negotiate a PD contract as a 5 V source and DFP and enter DisplayPort Alt
-  Mode, polled, once.
+  Mode, polled.
 
   Only for a sink found by Fusb302Probe with Rp presented, with the port's
-  VBUS already on.  Takes at most about four seconds when the partner does
-  not answer, about one second when it has no PD at all.  VbusSet, when
-  given, may be called to switch VBUS off for a second and on again, once,
-  when the partner acknowledged our capabilities but never sent a Request
-  (a sink that gave up on PD before the firmware got here) or sent a Hard
-  Reset.
+  VBUS already on.  One round takes about a second when the partner has no
+  PD at all.  A monitor that lives on our VBUS may need several seconds to
+  start before it answers: KeepWaiting decides how many rounds it gets here,
+  Fusb302DpTryAgain gives it more later.  VBUS is never touched: taking it
+  away would start such a monitor over.
 
   What is left running: the PD receiver with automatic GoodCRC, so the
   partner's later messages are acknowledged, and VCONN when it was turned
   on.  Fusb302DpService reads and answers them while the firmware runs.
 
-  @param[in]   Bus      Where the chip is.
-  @param[in]   State    Fusb302Probe's answer.
-  @param[in]   VbusSet  The board's VBUS switch, or NULL.
-  @param[out]  Dp       What happened, and the PD state for Fusb302DpService.
+  @param[in]   Bus          Where the chip is.
+  @param[in]   State        Fusb302Probe's answer.
+  @param[in]   KeepWaiting  Whether to go on, or NULL for one round.
+  @param[out]  Dp           What happened, and the PD state for the others.
 **/
 VOID
 EFIAPI
 Fusb302DpAltMode (
-  IN  CONST FUSB302_BUS    *Bus,
-  IN  CONST FUSB302_STATE  *State,
-  IN  FUSB302_VBUS_SET     VbusSet  OPTIONAL,
-  OUT FUSB302_DP           *Dp
+  IN  CONST FUSB302_BUS     *Bus,
+  IN  CONST FUSB302_STATE   *State,
+  IN  FUSB302_KEEP_WAITING  KeepWaiting  OPTIONAL,
+  OUT FUSB302_DP            *Dp
+  );
+
+/**
+  After a Fusb302DpAltMode that did not get to the alt mode: our
+  capabilities once more, and the alt mode if the partner takes them.  A
+  few milliseconds when it does not answer, for a timer.
+
+  @param[in]      Bus    Where the chip is.
+  @param[in,out]  Dp     From Fusb302DpAltMode.
+  @param[in]      Fresh  The partner lost its PD state (VBUS was away, a
+                         Hard Reset): start with MessageID 0.
+**/
+VOID
+EFIAPI
+Fusb302DpTryAgain (
+  IN     CONST FUSB302_BUS  *Bus,
+  IN OUT FUSB302_DP         *Dp,
+  IN     BOOLEAN            Fresh
   );
 
 /**
@@ -253,6 +278,32 @@ EFIAPI
 Fusb302SinkPresent (
   IN  CONST FUSB302_BUS  *Bus,
   OUT BOOLEAN            *Busy
+  );
+
+/**
+  One register transfer, for an OS driver that runs the port over this
+  firmware's I2C code (a FIFOS burst counts as one).  Takes the controller,
+  transfers and puts it back as found; usable at runtime.
+
+  @param[in]      Bus    Where the chip is.
+  @param[in]      Write  TRUE to write Data, FALSE to read into it.
+  @param[in]      Reg    FUSB302 register.
+  @param[in, out] Data   Bytes written or read.
+  @param[in]      Len    1 to 30 written, 1 to 32 read.
+  @param[out]     Busy   The controller was in the middle of a transfer.
+
+  @retval TRUE   Done.
+  @retval FALSE  Busy, bad length, or not acknowledged.
+**/
+BOOLEAN
+EFIAPI
+Fusb302RegTransfer (
+  IN     CONST FUSB302_BUS  *Bus,
+  IN     BOOLEAN            Write,
+  IN     UINT8              Reg,
+  IN OUT UINT8              *Data,
+  IN     UINTN              Len,
+  OUT    BOOLEAN            *Busy
   );
 
 #endif // FUSB302_LIB_H_
