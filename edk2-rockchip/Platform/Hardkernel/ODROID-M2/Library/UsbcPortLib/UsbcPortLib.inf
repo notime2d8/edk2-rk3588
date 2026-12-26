@@ -1,0 +1,35 @@
+#/** @file
+#
+#  ODROID-M2 USB-C port: FUSB302 on I2C8, VBUS GPIO0_A0, SBU bias
+#  GPIO4_A0/A1.
+#
+#  Copyright (c) 2026, Ga Hing Woo <gahing@gahingwoo.com>
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+#
+#**/
+
+[Defines]
+  INF_VERSION                    = 0x00010019
+  BASE_NAME                      = OdroidM2UsbcPortLib
+  FILE_GUID                      = 3f0e6a52-91bc-4d17-8a35-c5d2790be146
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = UsbcPortLib
+
+[Sources]
+  UsbcPortLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  Silicon/Rockchip/RockchipPkg.dec
+  Silicon/Rockchip/RK3588/RK3588.dec
+
+[LibraryClasses]
+  GpioLib
+  IoLib
+  PcdLib
+  RockchipPlatformLib
+
+[FixedPcd]
+  gRockchipTokenSpaceGuid.PcdI2cClockFrequency
