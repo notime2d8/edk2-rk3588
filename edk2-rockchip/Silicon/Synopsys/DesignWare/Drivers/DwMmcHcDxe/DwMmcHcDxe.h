@@ -79,6 +79,10 @@ typedef struct {
   // For Sd removable device enumeration.
   //
   EFI_EVENT                        ConnectEvent;
+  //
+  // Quiesce the controller before handing the machine to the OS.
+  //
+  EFI_EVENT                        ExitBootServicesEvent;
   LIST_ENTRY                       Queue;
 
   DW_MMC_HC_SLOT                   Slot[DW_MMC_HC_MAX_SLOT];
@@ -725,6 +729,17 @@ EFI_STATUS
 DwMmcWaitTrbEnv (
   IN DW_MMC_HC_PRIVATE_DATA  *Private,
   IN DW_MMC_HC_TRB           *Trb
+  );
+
+/**
+  Bring the controller back to idle after a failed command or transfer.
+
+  @param[in] Private        A pointer to the DW_MMC_HC_PRIVATE_DATA instance.
+
+**/
+VOID
+DwMmcHcRecover (
+  IN DW_MMC_HC_PRIVATE_DATA  *Private
   );
 
 /**

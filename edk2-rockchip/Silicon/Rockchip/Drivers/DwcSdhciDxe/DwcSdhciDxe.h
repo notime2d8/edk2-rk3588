@@ -15,11 +15,19 @@
 #define DWC_SDHCI_BASE  PcdGet32 (PcdDwcSdhciBaseAddress)
 
 #define SD_MMC_HC_CLOCK_CTRL  (DWC_SDHCI_BASE + 0x2C)
+#define SD_MMC_HC_NOR_INT_STS  (DWC_SDHCI_BASE + 0x30)
+#define SD_MMC_HC_ERR_INT_STS  (DWC_SDHCI_BASE + 0x32)
+#define SD_MMC_HC_NOR_INT_SIG  (DWC_SDHCI_BASE + 0x38)
+#define SD_MMC_HC_ERR_INT_SIG  (DWC_SDHCI_BASE + 0x3A)
 #define SD_MMC_HC_HOST_CTRL2  (DWC_SDHCI_BASE + 0x3E)
 
 // eMMC Registers
 #define EMMC_HOST_CTRL3   (DWC_SDHCI_BASE + 0x508)
+#define EMMC_HOST_CTRL3_CMD_CONFLICT  BIT0   // command conflict check
+#define EMMC_HOST_CTRL3_NO_CLK_GATE   BIT4   // keep the internal clock ungated
 #define EMMC_EMMC_CTRL    (DWC_SDHCI_BASE + 0x52C)
+#define EMMC_MISC_CON     (DWC_SDHCI_BASE + 0x81C)
+#define EMMC_MISC_INTCLK_EN           BIT1   // internal clock; cleared by a full reset
 #define EMMC_DLL_CTRL     (DWC_SDHCI_BASE + 0x800)
 #define EMMC_DLL_RXCLK    (DWC_SDHCI_BASE + 0x804)
 #define EMMC_DLL_TXCLK    (DWC_SDHCI_BASE + 0x808)
@@ -28,7 +36,9 @@
 #define EMMC_DLL_STATUS0  (DWC_SDHCI_BASE + 0x840)
 #define EMMC_DLL_STATUS1  (DWC_SDHCI_BASE + 0x844)
 
-#define CLOCK_CTRL_SDCLK_ENABLE  BIT2
+#define CLOCK_CTRL_INT_CLK_ENABLE  BIT0
+#define CLOCK_CTRL_INT_CLK_STABLE  BIT1
+#define CLOCK_CTRL_SDCLK_ENABLE    BIT2
 
 #define HOST_CTRL2_HS400  (BIT2 | BIT1 | BIT0)
 
@@ -36,9 +46,11 @@
 
 #define EMMC_DLL_CTRL_SRST                 BIT1
 #define EMMC_DLL_CTRL_START                BIT0
+#define EMMC_DLL_CTRL_BYPASS               BIT24  // 52 MHz and below
 #define EMMC_DLL_CTRL_START_POINT_DEFAULT  (5 << 16)
 #define EMMC_DLL_CTRL_INCREMENT_DEFAULT    (2 << 8)
 
+#define EMMC_DLL_RXCLK_ORI_GATE  BIT31  // gate RXCLK while the DLL is bypassed
 #define EMMC_DLL_NO_INVERTER     BIT29
 #define EMMC_DLL_DLYENA          BIT27
 #define EMMC_DLL_TAPNUM_FROM_SW  BIT24

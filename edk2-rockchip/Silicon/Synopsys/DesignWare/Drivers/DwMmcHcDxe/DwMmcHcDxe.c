@@ -10,6 +10,8 @@
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 
+#include <IndustryStandard/Sd.h>
+
 #include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
 #include <Library/DevicePathLib.h>
@@ -55,6 +57,7 @@ DW_MMC_HC_PRIVATE_DATA  gDwMmcHcTemplate = {
   0,                                                     // PreviousSlot
   NULL,                                                  // TimerEvent
   NULL,                                                  // ConnectEvent
+  NULL,                                                  // ExitBootServicesEvent
                                                          // Queue
   INITIALIZE_LIST_HEAD_VARIABLE (gDwMmcHcTemplate.Queue),
   {                                 // Slot
@@ -548,6 +551,67 @@ DwMmcHcDriverBindingSupported (
 }
 
 /**
+  Put the controller back to sleep before the OS takes over.
+
+  ExitBootServices notification.  This runs at TPL_NOTIFY with no memory
+  allocation and no protocol use, which is all that is allowed here: MMIO
+  writes only.
+
+  What it undoes: DwMmcHcEnableInterrupt leaves IDINTEN = ~0, and the
+  controller is started with DW_MMC_CTRL_INT_EN, so the interrupt output to
+  the GIC is live.  The SD GSIV is level triggered.  An IDMAC interrupt is
+  reported in IDSTS, not in RINTSTS, so an OS host driver that services
+  MINTSTS sees nothing to do, declines the interrupt, and the line stays
+  asserted, with no handler willing to clear it.
+
+  @param[in] Event    The event.
+  @param[in] Context  The DW_MMC_HC_PRIVATE_DATA for this controller.
+
+**/
+VOID
+EFIAPI
+DwMmcHcNotifyExitBootServices (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  DW_MMC_HC_PRIVATE_DATA  *Private;
+  UINTN                   DevBase;
+  UINT32                  Ctrl;
+
+  Private = (DW_MMC_HC_PRIVATE_DATA *)Context;
+  if (Private == NULL) {
+    return;
+  }
+
+  DevBase = Private->DevBase;
+
+  //
+  // Order matters.  Stop the sources first, then take the output away, then
+  // acknowledge what is already latched, so nothing can re-assert the line
+  // between the steps.
+  //
+  MmioWrite32 (DevBase + DW_MMC_INTMASK, 0);
+  MmioWrite32 (DevBase + DW_MMC_IDINTEN, 0);
+
+  Ctrl  = MmioRead32 (DevBase + DW_MMC_CTRL);
+  Ctrl &= ~(UINT32)(DW_MMC_CTRL_INT_EN | DW_MMC_CTRL_IDMAC_EN);
+  MmioWrite32 (DevBase + DW_MMC_CTRL, Ctrl);
+
+  //
+  // IDMAC off at the bus-mode register too; clearing IDMAC_EN in CTRL alone
+  // leaves the descriptor engine armed.
+  //
+  MmioWrite32 (DevBase + DW_MMC_BMOD, 0);
+
+  //
+  // Both status registers are write-1-to-clear.
+  //
+  MmioWrite32 (DevBase + DW_MMC_RINTSTS, MAX_UINT32);
+  MmioWrite32 (DevBase + DW_MMC_IDSTS, MAX_UINT32);
+}
+
+/**
   Starts a device controller or a bus controller.
 
   The Start() function is designed to be invoked from the EFI boot service
@@ -695,6 +759,36 @@ DwMmcHcDriverBindingStart (
   }
 
   //
+  // Quiesce the controller at ExitBootServices.
+  //
+  // Nothing did this before, and with a card in the slot the controller is
+  // handed to the OS with its interrupt output enabled (DW_MMC_CTRL_INT_EN)
+  // and every IDMAC interrupt unmasked (IDINTEN = ~0, set by
+  // DwMmcHcEnableInterrupt).  The GSIV in Sdhc.asl is level triggered, and an
+  // IDMAC interrupt is reported in IDSTS rather than in RINTSTS, so an OS
+  // driver that reads MINTSTS sees nothing, declines the interrupt, and the
+  // line stays asserted with no one to clear it.
+  //
+  // Registered on the controller's own handle so it is created once per
+  // controller and torn down with it.
+  //
+  Status = gBS->CreateEvent (
+                  EVT_SIGNAL_EXIT_BOOT_SERVICES,
+                  TPL_NOTIFY,
+                  DwMmcHcNotifyExitBootServices,
+                  Private,
+                  &Private->ExitBootServicesEvent
+                  );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((
+      DEBUG_ERROR,
+      "DwMmcHcDriverBindingStart: no ExitBootServices event: %r\n",
+      Status
+      ));
+    goto Done;
+  }
+
+  //
   // Start the asynchronous I/O monitor
   //
   Status = gBS->CreateEvent (
@@ -743,6 +837,10 @@ DwMmcHcDriverBindingStart (
 
 Done:
   if (EFI_ERROR (Status)) {
+    if ((Private != NULL) && (Private->ExitBootServicesEvent != NULL)) {
+      gBS->CloseEvent (Private->ExitBootServicesEvent);
+    }
+
     if ((Private != NULL) && (Private->TimerEvent != NULL)) {
       gBS->CloseEvent (Private->TimerEvent);
     }
@@ -825,6 +923,11 @@ DwMmcHcDriverBindingStop (
   //
   // Close Non-Blocking timer and free Task list.
   //
+  if (Private->ExitBootServicesEvent != NULL) {
+    gBS->CloseEvent (Private->ExitBootServicesEvent);
+    Private->ExitBootServicesEvent = NULL;
+  }
+
   if (Private->TimerEvent != NULL) {
     gBS->CloseEvent (Private->TimerEvent);
     Private->TimerEvent = NULL;
@@ -874,6 +977,83 @@ DwMmcHcDriverBindingStop (
   FreePool (Private);
 
   DEBUG ((DEBUG_INFO, "DwMmcHcDriverBindingStop: End with %r\n", Status));
+
+  return Status;
+}
+
+//
+// How often a failed block read or write is repeated.
+//
+#define DW_MMC_BLOCK_TRANSFER_RETRIES  3
+
+/**
+  Tell whether the packet is a block read or write (CMD17, 18, 24, 25). These
+  can be repeated as they are; the index values are the same for SD and eMMC.
+
+  @param[in] Packet         A pointer to the SD command data structure.
+
+  @retval TRUE              It is a block read or write with data.
+
+**/
+STATIC
+BOOLEAN
+DwMmcIsBlockTransfer (
+  IN EFI_SD_MMC_PASS_THRU_COMMAND_PACKET  *Packet
+  )
+{
+  if ((Packet->InTransferLength == 0) && (Packet->OutTransferLength == 0)) {
+    return FALSE;
+  }
+
+  switch (Packet->SdMmcCmdBlk->CommandIndex) {
+    case SD_READ_SINGLE_BLOCK:
+    case SD_READ_MULTIPLE_BLOCK:
+    case SD_WRITE_SINGLE_BLOCK:
+    case SD_WRITE_MULTIPLE_BLOCK:
+      return TRUE;
+    default:
+      return FALSE;
+  }
+}
+
+/**
+  Send one command packet and wait for its result (blocking I/O).
+
+  @param[in]     Private        A pointer to the DW_MMC_HC_PRIVATE_DATA
+                                instance.
+  @param[in]     Slot           The slot number of the card.
+  @param[in,out] Packet         A pointer to the SD command data structure.
+
+  @retval EFI_SUCCESS           The packet was executed.
+  @retval Others                The packet failed.
+
+**/
+STATIC
+EFI_STATUS
+DwMmcPassThruSync (
+  IN     DW_MMC_HC_PRIVATE_DATA               *Private,
+  IN     UINT8                                Slot,
+  IN OUT EFI_SD_MMC_PASS_THRU_COMMAND_PACKET  *Packet
+  )
+{
+  EFI_STATUS     Status;
+  DW_MMC_HC_TRB  *Trb;
+
+  Trb = DwMmcCreateTrb (Private, Slot, Packet, NULL);
+  if (Trb == NULL) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  Status = DwMmcWaitTrbEnv (Private, Trb);
+  if (!EFI_ERROR (Status)) {
+    Status = DwMmcExecTrb (Private, Trb);
+  }
+
+  if (!EFI_ERROR (Status)) {
+    Status = DwMmcWaitTrbResult (Private, Trb);
+  }
+
+  DwMmcFreeTrb (Trb);
 
   return Status;
 }
@@ -930,10 +1110,14 @@ DwMmcPassThruPassThru (
   IN     EFI_EVENT                            Event    OPTIONAL
   )
 {
-  EFI_STATUS              Status;
-  DW_MMC_HC_PRIVATE_DATA  *Private;
-  DW_MMC_HC_TRB           *Trb;
-  EFI_TPL                 OldTpl;
+  EFI_STATUS                           Status;
+  DW_MMC_HC_PRIVATE_DATA               *Private;
+  DW_MMC_HC_TRB                        *Trb;
+  EFI_TPL                              OldTpl;
+  UINTN                                Attempt;
+  EFI_SD_MMC_COMMAND_BLOCK             StopCmdBlk;
+  EFI_SD_MMC_STATUS_BLOCK              StopStatusBlk;
+  EFI_SD_MMC_PASS_THRU_COMMAND_PACKET  StopPacket;
 
   if ((This == NULL) || (Packet == NULL)) {
     return EFI_INVALID_PARAMETER;
@@ -961,15 +1145,15 @@ DwMmcPassThruPassThru (
     return EFI_NO_MEDIA;
   }
 
-  Trb = DwMmcCreateTrb (Private, Slot, Packet, Event);
-  if (Trb == NULL) {
-    return EFI_OUT_OF_RESOURCES;
-  }
-
   //
-  // Immediately return for async I/O.
+  // Queue the request and return at once for async I/O.
   //
   if (Event != NULL) {
+    Trb = DwMmcCreateTrb (Private, Slot, Packet, Event);
+    if (Trb == NULL) {
+      return EFI_OUT_OF_RESOURCES;
+    }
+
     return EFI_SUCCESS;
   }
 
@@ -986,25 +1170,65 @@ DwMmcPassThruPassThru (
     gBS->RestoreTPL (OldTpl);
   }
 
-  Status = DwMmcWaitTrbEnv (Private, Trb);
-  if (EFI_ERROR (Status)) {
-    goto Done;
+  Status = DwMmcPassThruSync (Private, Slot, Packet);
+  if (!EFI_ERROR (Status) || !DwMmcIsBlockTransfer (Packet)) {
+    return Status;
   }
 
-  Status = DwMmcExecTrb (Private, Trb);
-  if (EFI_ERROR (Status)) {
-    goto Done;
+  //
+  // A block read or write failed. The card may still be sending or waiting
+  // for data and the controller holds the error, so without recovery every
+  // later command fails too and the boot volume is gone after one bad read.
+  // Bring the controller back to idle, stop the card (CMD12) and repeat the
+  // transfer: the same blocks are read or written again, which is safe.
+  //
+  for (Attempt = 1; Attempt <= DW_MMC_BLOCK_TRANSFER_RETRIES; Attempt++) {
+    DEBUG ((
+      DEBUG_ERROR,
+      "DwMmc: CMD%d arg 0x%x failed (%r), retry %d of %d\n",
+      Packet->SdMmcCmdBlk->CommandIndex,
+      Packet->SdMmcCmdBlk->CommandArgument,
+      Status,
+      Attempt,
+      DW_MMC_BLOCK_TRANSFER_RETRIES
+      ));
+
+    if (!Private->Slot[Slot].MediaPresent) {
+      return EFI_NO_MEDIA;
+    }
+
+    DwMmcHcRecover (Private);
+
+    ZeroMem (&StopCmdBlk, sizeof (StopCmdBlk));
+    ZeroMem (&StopStatusBlk, sizeof (StopStatusBlk));
+    ZeroMem (&StopPacket, sizeof (StopPacket));
+    StopCmdBlk.CommandIndex   = SD_STOP_TRANSMISSION;
+    StopCmdBlk.CommandType    = SdMmcCommandTypeAc;
+    StopCmdBlk.ResponseType   = SdMmcResponseTypeR1b;
+    StopPacket.SdMmcCmdBlk    = &StopCmdBlk;
+    StopPacket.SdMmcStatusBlk = &StopStatusBlk;
+    StopPacket.Timeout        = DW_MMC_HC_GENERIC_TIMEOUT;
+    //
+    // A card that is already idle does not answer CMD12: that failure means
+    // nothing, and the recovery below clears it.
+    //
+    DwMmcPassThruSync (Private, Slot, &StopPacket);
+    DwMmcHcRecover (Private);
+
+    Status = DwMmcPassThruSync (Private, Slot, Packet);
+    if (!EFI_ERROR (Status)) {
+      return Status;
+    }
   }
 
-  Status = DwMmcWaitTrbResult (Private, Trb);
-  if (EFI_ERROR (Status)) {
-    goto Done;
-  }
-
-Done:
-  if (Trb != NULL) {
-    DwMmcFreeTrb (Trb);
-  }
+  DEBUG ((
+    DEBUG_ERROR,
+    "DwMmc: CMD%d arg 0x%x failed after %d retries (%r)\n",
+    Packet->SdMmcCmdBlk->CommandIndex,
+    Packet->SdMmcCmdBlk->CommandArgument,
+    DW_MMC_BLOCK_TRANSFER_RETRIES,
+    Status
+    ));
 
   return Status;
 }
