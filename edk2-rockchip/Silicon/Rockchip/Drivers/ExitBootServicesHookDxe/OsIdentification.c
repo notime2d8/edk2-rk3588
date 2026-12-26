@@ -80,9 +80,17 @@ FindPeImageBase (
   while (Base != 0) {
     DosHdr = (EFI_IMAGE_DOS_HEADER *)Base;
     if (DosHdr->e_magic == EFI_IMAGE_DOS_SIGNATURE) {
-      Hdr.Pe32 = (EFI_IMAGE_NT_HEADERS32 *)(Base + DosHdr->e_lfanew);
-      if (Hdr.Pe32->Signature == EFI_IMAGE_NT_SIGNATURE) {
-        break;
+      //
+      // A stray 'MZ' in the scanned memory can give any offset: follow only a
+      // plausible one, or the read below faults (as in edk2-rk3576).
+      //
+      if ((DosHdr->e_lfanew >= sizeof (EFI_IMAGE_DOS_HEADER)) &&
+          (DosHdr->e_lfanew < SIZE_1MB))
+      {
+        Hdr.Pe32 = (EFI_IMAGE_NT_HEADERS32 *)(Base + DosHdr->e_lfanew);
+        if (Hdr.Pe32->Signature == EFI_IMAGE_NT_SIGNATURE) {
+          break;
+        }
       }
     }
 

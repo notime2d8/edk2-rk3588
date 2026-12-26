@@ -1352,6 +1352,8 @@ FvbDiskNvDumpHandler (
   DEBUG ((DEBUG_INFO, "NV data dumped!\n"));
 
   mFvbDevice->DiskDataInvalidated = FALSE;
+  Status = PcdSet32S (PcdNvStoreSaves, PcdGet32 (PcdNvStoreSaves) + 1);
+  ASSERT_EFI_ERROR (Status);
 }
 
 STATIC
