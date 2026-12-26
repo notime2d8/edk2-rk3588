@@ -347,6 +347,8 @@ EdidDetailedTimingToDisplayMode (
   OUT DISPLAY_MODE          *DisplayMode
   )
 {
+  UINT32  Blanking;
+
   if (DetailedTiming->PixelClock == 0) {
     return EFI_INVALID_PARAMETER;
   }
@@ -375,9 +377,15 @@ EdidDetailedTimingToDisplayMode (
     ((DetailedTiming->HSyncOffsetHiHSyncWidthHiVSyncOffsetHiSyncWidthHi & 0x30) << 4) |
     DetailedTiming->HSyncWidthLo;
 
-  DisplayMode->HBackPorch =
-    (((DetailedTiming->HActiveHiBlankingHi & 0x0F) << 8) | DetailedTiming->HBlankingLo) -
-    (DisplayMode->HFrontPorch + DisplayMode->HSync);
+  //
+  // A bad EDID: sync and front porch longer than the blanking would wrap.
+  //
+  Blanking = ((DetailedTiming->HActiveHiBlankingHi & 0x0F) << 8) | DetailedTiming->HBlankingLo;
+  if (DisplayMode->HFrontPorch + DisplayMode->HSync > Blanking) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  DisplayMode->HBackPorch = Blanking - (DisplayMode->HFrontPorch + DisplayMode->HSync);
 
   DisplayMode->HSyncActive =
     (DetailedTiming->Features & EdidDetailedTimingFeatureHorizontalSyncPositive) != 0;
@@ -393,9 +401,15 @@ EdidDetailedTimingToDisplayMode (
     ((DetailedTiming->HSyncOffsetHiHSyncWidthHiVSyncOffsetHiSyncWidthHi & 0x03) << 4) |
     (DetailedTiming->VSyncOffsetLoSyncWidthLo & 0x0F);
 
-  DisplayMode->VBackPorch =
-    (((DetailedTiming->VActiveHiBlankingHi & 0x0F) << 8) | DetailedTiming->VBlankingLo) -
-    (DisplayMode->VFrontPorch + DisplayMode->VSync);
+  //
+  // A bad EDID: sync and front porch longer than the blanking would wrap.
+  //
+  Blanking = ((DetailedTiming->VActiveHiBlankingHi & 0x0F) << 8) | DetailedTiming->VBlankingLo;
+  if (DisplayMode->VFrontPorch + DisplayMode->VSync > Blanking) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  DisplayMode->VBackPorch = Blanking - (DisplayMode->VFrontPorch + DisplayMode->VSync);
 
   DisplayMode->VSyncActive =
     (DetailedTiming->Features & EdidDetailedTimingFeatureVerticalSyncPositive) != 0;
