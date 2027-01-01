@@ -25,6 +25,66 @@
 #define EMMC_DISABLE_HS400     FixedPcdGetBool(PcdDwcSdhciDisableHs400)
 
 STATIC EFI_HANDLE  mSdMmcControllerHandle;
+STATIC EFI_EVENT   mExitBootServicesEvent;
+
+/**
+  Wait for the controller's internal clock to relock, then start the card clock.
+
+  SdMmcPciHcDxe has the card clock running by the time it calls
+  EdkiiSdMmcSwitchClockFreqPost, and the hook then changes the CRU rate that
+  feeds the controller. Without a new stable handshake the next commands fail.
+  Linux ends dwcmshc_rk3568_set_clock() the same way (sdhci_enable_clk()).
+**/
+STATIC
+VOID
+DwcSdhciRestartCardClock (
+  VOID
+  )
+{
+  UINTN  Retry;
+
+  MmioAnd16 ((UINT32)SD_MMC_HC_CLOCK_CTRL, (UINT16) ~CLOCK_CTRL_SDCLK_ENABLE);
+  MmioOr16 ((UINT32)SD_MMC_HC_CLOCK_CTRL, CLOCK_CTRL_INT_CLK_ENABLE);
+
+  //
+  // Linux allows the internal clock 150 ms to relock.
+  //
+  for (Retry = 0; Retry < 15000; Retry++) {
+    if ((MmioRead16 ((UINT32)SD_MMC_HC_CLOCK_CTRL) & CLOCK_CTRL_INT_CLK_STABLE) != 0) {
+      break;
+    }
+
+    gBS->Stall (10);
+  }
+
+  if (Retry == 15000) {
+    DEBUG ((DEBUG_ERROR, "DwcSdhci: internal clock never reported stable\n"));
+  }
+
+  MmioOr16 ((UINT32)SD_MMC_HC_CLOCK_CTRL, CLOCK_CTRL_SDCLK_ENABLE);
+}
+
+/**
+  Stop the controller signalling interrupts before the OS takes over:
+  SdMmcPciHcDxe enables the signal registers and never turns them off, and the
+  interrupt is level triggered. TPL_NOTIFY, so MMIO only.
+**/
+STATIC
+VOID
+EFIAPI
+DwcSdhciNotifyExitBootServices (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  //
+  // Signal enables first, then acknowledge what is latched (write 1 to clear).
+  //
+  MmioWrite16 ((UINT32)SD_MMC_HC_NOR_INT_SIG, 0);
+  MmioWrite16 ((UINT32)SD_MMC_HC_ERR_INT_SIG, 0);
+  MmioWrite16 ((UINT32)SD_MMC_HC_NOR_INT_STS, MAX_UINT16);
+  MmioWrite16 ((UINT32)SD_MMC_HC_ERR_INT_STS, MAX_UINT16);
+}
 
 /**
   Override function for SDHCI capability bits
@@ -122,6 +182,12 @@ EmmcSdMmcNotifyPhase (
   ASSERT (Slot == 0);
 
   switch (PhaseType) {
+    case EdkiiSdMmcResetPost:
+      /* A full reset clears the internal clock enable, as in Linux'
+       * rk35xx_sdhci_reset(). */
+      MmioOr32 (EMMC_MISC_CON, EMMC_MISC_INTCLK_EN);
+      break;
+
     case EdkiiSdMmcInitHostPost:
       /*
        * Just before this Notification POWER_CTRL is toggled to power off
@@ -168,9 +234,17 @@ EmmcSdMmcNotifyPhase (
 
       DwcSdhciSetClockRate (MaxClockFreq);
 
+      //
+      // As dwcmshc_rk3568_set_clock() does on every rate change: no command
+      // conflict check, no internal clock gating, and the clock stopped while
+      // the DLL is set up. DwcSdhciRestartCardClock() brings it back.
+      //
+      MmioAndThenOr32 (EMMC_HOST_CTRL3, ~(UINT32)EMMC_HOST_CTRL3_CMD_CONFLICT, EMMC_HOST_CTRL3_NO_CLK_GATE);
+      MmioWrite16 ((UINT32)SD_MMC_HC_CLOCK_CTRL, 0);
+
       if (MaxClockFreq <= 52000000UL) {
-        MmioWrite32 (EMMC_DLL_CTRL, 0);
-        MmioWrite32 (EMMC_DLL_RXCLK, 0);
+        MmioWrite32 (EMMC_DLL_CTRL, EMMC_DLL_CTRL_BYPASS | EMMC_DLL_CTRL_START);
+        MmioWrite32 (EMMC_DLL_RXCLK, EMMC_DLL_RXCLK_ORI_GATE);
         MmioWrite32 (EMMC_DLL_TXCLK, 0);
         MmioWrite32 (EMMC_DLL_CMDOUT, 0);
         MmioWrite32 (
@@ -179,6 +253,7 @@ EmmcSdMmcNotifyPhase (
           EMMC_DLL_STRBIN_DELAY_NUM_SEL |
           EMMC_DLL_STRBIN_DELAY_NUM_DEFAULT << EMMC_DLL_STRBIN_DELAY_NUM_OFFSET
           );
+        DwcSdhciRestartCardClock ();
         break;
       }
 
@@ -235,6 +310,7 @@ EmmcSdMmcNotifyPhase (
         EMMC_DLL_DLYENA |
         EMMC_DLL_STRBIN_TAPNUM_DEFAULT | EMMC_DLL_TAPNUM_FROM_SW
         );
+      DwcSdhciRestartCardClock ();
       break;
 
     default:
@@ -268,7 +344,8 @@ DwcSdhciDxeInitialize (
   /* Configure pins */
   DwcSdhciSetIoMux ();
 
-  /* Disable Command Conflict Check */
+  /* Internal clock on, no Command Conflict Check */
+  MmioOr32 (EMMC_MISC_CON, EMMC_MISC_INTCLK_EN);
   MmioWrite32 (EMMC_HOST_CTRL3, 0);
 
   /* Disable DLL for identification */
@@ -296,6 +373,17 @@ DwcSdhciDxeInitialize (
                   (VOID **)&mSdMmcOverride
                   );
   ASSERT_EFI_ERROR (Status);
+
+  Status = gBS->CreateEvent (
+                  EVT_SIGNAL_EXIT_BOOT_SERVICES,
+                  TPL_NOTIFY,
+                  DwcSdhciNotifyExitBootServices,
+                  NULL,
+                  &mExitBootServicesEvent
+                  );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "DwcSdhciDxe: no ExitBootServices event: %r\n", Status));
+  }
 
   return EFI_SUCCESS;
 }
