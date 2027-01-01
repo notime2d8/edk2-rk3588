@@ -37,6 +37,7 @@
   UefiBootServicesTableLib
   UefiRuntimeLib
   RockchipPlatformLib
+  SynchronizationLib
   TimerLib
 
 [Protocols]
@@ -52,6 +53,9 @@
   gRockchipTokenSpaceGuid.PcdI2cSlaveBusesRuntimeSupport
   gRockchipTokenSpaceGuid.PcdI2cClockFrequency
   gRockchipTokenSpaceGuid.PcdI2cBaudRate
+
+[FixedPcd]
+  gRockchipTokenSpaceGuid.PcdI2cRuntimeHwLockAddress
 
 [Guids]
   gEfiEndOfDxeEventGroupGuid

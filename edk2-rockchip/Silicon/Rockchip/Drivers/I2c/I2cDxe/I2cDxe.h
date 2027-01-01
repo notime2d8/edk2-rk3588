@@ -156,6 +156,8 @@ typedef struct {
   EFI_I2C_ENUMERATE_PROTOCOL                       I2cEnumerate;
   EFI_I2C_BUS_CONFIGURATION_MANAGEMENT_PROTOCOL    I2cBusConf;
   ROCKCHIP_I2C_MASTER_PROTOCOL                     RockchipI2cMaster;
+  volatile UINT32                                  RuntimeLock;
+  UINTN                                            HwLock;
 } I2C_MASTER_CONTEXT;
 
 #define I2C_SC_FROM_MASTER(a)     CR (a, I2C_MASTER_CONTEXT, I2cMaster, I2C_MASTER_SIGNATURE)

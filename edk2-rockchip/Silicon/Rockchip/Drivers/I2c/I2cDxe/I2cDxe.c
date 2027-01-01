@@ -14,6 +14,7 @@
 #include <Protocol/I2c.h>
 #include <Protocol/RockchipI2cMasterProtocol.h>
 
+#include <Library/SynchronizationLib.h>
 #include <Library/TimerLib.h>
 #include <Library/BaseLib.h>
 #include <Library/IoLib.h>
@@ -167,6 +168,7 @@ I2cVirtualAddressChangeNotify (
   I2C_MASTER_CONTEXT  *I2cMasterContext = Context;
 
   EfiConvertPointer (0x0, (VOID **)&I2cMasterContext->BaseAddress);
+  EfiConvertPointer (EFI_OPTIONAL_PTR, (VOID **)&I2cMasterContext->HwLock);
   EfiConvertPointer (0x0, (VOID **)&I2cMasterContext->I2cMaster.SetBusFrequency);
   EfiConvertPointer (0x0, (VOID **)&I2cMasterContext->I2cMaster.Reset);
   EfiConvertPointer (0x0, (VOID **)&I2cMasterContext->I2cMaster.StartRequest);
@@ -221,6 +223,7 @@ I2cInitialiseController (
   I2cMasterContext->BaseAddress                          = BaseAddress;
   I2cMasterContext->Bus                                  = BusId;
   I2cMasterContext->RuntimeSupport                       = RuntimeSupport;
+  I2cMasterContext->RockchipI2cMaster.RuntimeLock        = RuntimeSupport ? &I2cMasterContext->RuntimeLock : NULL;
 
   if (RuntimeSupport) {
     Status = gDS->AddMemorySpace (
@@ -271,6 +274,31 @@ I2cInitialiseController (
         ));
       goto fail;
     }
+  }
+
+  if (RuntimeSupport && (FixedPcdGet32 (PcdI2cRuntimeHwLockAddress) != 0)) {
+    //
+    // The spinlocks' page may be there already; what counts is that it is
+    // mapped at runtime.
+    //
+    gDS->AddMemorySpace (
+           EfiGcdMemoryTypeMemoryMappedIo,
+           FixedPcdGet32 (PcdI2cRuntimeHwLockAddress) & ~(UINTN)EFI_PAGE_MASK,
+           EFI_PAGE_SIZE,
+           EFI_MEMORY_UC | EFI_MEMORY_RUNTIME
+           );
+    Status = gDS->SetMemorySpaceAttributes (
+                    FixedPcdGet32 (PcdI2cRuntimeHwLockAddress) & ~(UINTN)EFI_PAGE_MASK,
+                    EFI_PAGE_SIZE,
+                    EFI_MEMORY_UC | EFI_MEMORY_RUNTIME
+                    );
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR, "%a: no hardware lock for bus %d. Status=%r\n", __func__, BusId, Status));
+      goto fail;
+    }
+
+    I2cMasterContext->HwLock                          = FixedPcdGet32 (PcdI2cRuntimeHwLockAddress);
+    I2cMasterContext->RockchipI2cMaster.RuntimeHwLock = I2cMasterContext->HwLock;
   }
 
   if (I2cGetVersion (I2cMasterContext) >= RkI2cVersion1) {
@@ -427,8 +455,14 @@ I2cInitialise (
                BusRuntimeSupport[Index]
                );
 
+    //
+    // One bus failing to come up (its runtime mapping, say) must not take
+    // the buses already started down with it: returning an error here
+    // unloads the driver under the protocols it has installed.
+    //
     if (EFI_ERROR (Status)) {
-      return Status;
+      DEBUG ((DEBUG_ERROR, "%a: bus %d not started: %r\n", __FUNCTION__, DeviceBusPcd[Index], Status));
+      continue;
     }
   }
 
@@ -902,6 +936,8 @@ out:
   return (Status);
 }
 
+#define I2C_RUNTIME_LOCK_WAIT_US  5000
+
 /*
  * I2cStartRequest should be called only by I2cHost.
  * I2C device drivers ought to use EFI_I2C_IO_PROTOCOL instead.
@@ -948,12 +984,36 @@ I2cStartRequest (
     Tpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
   } else if (I2cMasterContext->RuntimeSupport) {
     //
-    // TO-DO:
-    // Implement some synchronization mechanism between this code path
-    // and the HLOS I2C driver, to prevent a race condition.
+    // Another runtime driver may drive this controller too (it takes
+    // RockchipI2cMaster.RuntimeLock per transfer, under a millisecond):
+    // wait for it.  An OS I2C driver on the same controller is still not
+    // synchronized with, see
+    // https://github.com/edk2-porting/edk2-rk3588/issues/70.
     //
-    // See: https://github.com/edk2-porting/edk2-rk3588/issues/70
-    //
+    for (i = 0; InterlockedCompareExchange32 ((UINT32 *)&I2cMasterContext->RuntimeLock, 0, 1) != 0; i++) {
+      if (i >= I2C_RUNTIME_LOCK_WAIT_US) {
+        return EFI_NOT_READY;
+      }
+
+      MicroSecondDelay (1);
+    }
+
+    // And for ACPI code, which can only take the hardware lock.
+    if (I2cMasterContext->HwLock != 0) {
+      for (i = 0; ; i++) {
+        MmioWrite32 (I2cMasterContext->HwLock, ROCKCHIP_I2C_HWLOCK_FIRMWARE);
+        if ((MmioRead32 (I2cMasterContext->HwLock) & ROCKCHIP_I2C_HWLOCK_MASK) == ROCKCHIP_I2C_HWLOCK_FIRMWARE) {
+          break;
+        }
+
+        if (i >= I2C_RUNTIME_LOCK_WAIT_US) {
+          InterlockedCompareExchange32 ((UINT32 *)&I2cMasterContext->RuntimeLock, 1, 0);
+          return EFI_NOT_READY;
+        }
+
+        MicroSecondDelay (1);
+      }
+    }
   }
 
   for (i = 0; i < Count; i++) {
@@ -1000,7 +1060,11 @@ I2cStartRequest (
   if (!AtRuntime) {
     gBS->RestoreTPL (Tpl);
   } else if (I2cMasterContext->RuntimeSupport) {
-    // TO-DO: See above.
+    if (I2cMasterContext->HwLock != 0) {
+      MmioWrite32 (I2cMasterContext->HwLock, 0);
+    }
+
+    InterlockedCompareExchange32 ((UINT32 *)&I2cMasterContext->RuntimeLock, 1, 0);
   }
 
   //
@@ -1163,7 +1227,7 @@ I2cEnableConf (
 {
   /* do nothing */
   if (I2cStatus != NULL) {
-    I2cStatus = EFI_SUCCESS;
+    *I2cStatus = EFI_SUCCESS;
   }
 
   if (Event != NULL) {

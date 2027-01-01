@@ -815,3 +815,18 @@ RK806PinSetFunction (
 
   return pmic_clrsetbits (cs_id, conf->fun_reg, mask, val);
 }
+
+RETURN_STATUS
+RK806RegRead (
+  IN  UINT8  Cs,
+  IN  UINT8  Reg,
+  OUT UINT8  *Value
+  )
+{
+  if (Value == NULL) {
+    return RETURN_INVALID_PARAMETER;
+  }
+
+  *Value = 0;
+  return pmic_reg_read (Cs, Reg, Value, 1);
+}
