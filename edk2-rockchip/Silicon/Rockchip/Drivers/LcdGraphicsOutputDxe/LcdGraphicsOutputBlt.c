@@ -50,8 +50,8 @@ LcdGraphicsBltCheckParameters (
   if ((BltOperation == EfiBltVideoToBltBuffer) ||
       (BltOperation == EfiBltVideoToVideo))
   {
-    if ((SourceY + Height > VerticalResolution) ||
-        (SourceX + Width > HorizontalResolution))
+    if ((Height > VerticalResolution) || (SourceY > VerticalResolution - Height) ||
+        (Width > HorizontalResolution) || (SourceX > HorizontalResolution - Width))
     {
       return EFI_INVALID_PARAMETER;
     }
@@ -65,8 +65,8 @@ LcdGraphicsBltCheckParameters (
       (BltOperation == EfiBltBufferToVideo) ||
       (BltOperation == EfiBltVideoToVideo))
   {
-    if ((DestinationY + Height > VerticalResolution) ||
-        (DestinationX + Width > HorizontalResolution))
+    if ((Height > VerticalResolution) || (DestinationY > VerticalResolution - Height) ||
+        (Width > HorizontalResolution) || (DestinationX > HorizontalResolution - Width))
     {
       return EFI_INVALID_PARAMETER;
     }
