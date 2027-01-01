@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Notime2d8 <notime2d8@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 03:25:00 -0600
+Subject: [PATCH] fix(rk3588): SD card clock phases above 82 MHz
+
+The delay for a phase was worked out in 32 bits and overflowed: at 198 MHz
+a phase between two 90 degree steps came out up to 6 ns, more than a clock
+period, too late. The SD card driver then tuned its sampling point on a
+scale that was not one.
+
+---
+ plat/rockchip/rk3588/plat_sip_sdmmc.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/plat/rockchip/rk3588/plat_sip_sdmmc.c b/plat/rockchip/rk3588/plat_sip_sdmmc.c
+--- a/plat/rockchip/rk3588/plat_sip_sdmmc.c
++++ b/plat/rockchip/rk3588/plat_sip_sdmmc.c
+@@ -40,9 +40,10 @@
+  * RK3588 TRM-Part2 3.6.7:
+  * The delay time of every element is in the range of 36ps~68ps,
+  * varying with different voltage and temperature.
++ * 64 bits: an element times a rate above 82 MHz does not fit in 32.
+  */
+-#define CRU_SD_DELAY_ELEMENT_PS_MIN	36
+-#define CRU_SD_DELAY_ELEMENT_PS_MAX	68
++#define CRU_SD_DELAY_ELEMENT_PS_MIN	36ULL
++#define CRU_SD_DELAY_ELEMENT_PS_MAX	68ULL
+ #define CRU_SD_DELAY_ELEMENT_PS  \
+ 	((CRU_SD_DELAY_ELEMENT_PS_MIN + CRU_SD_DELAY_ELEMENT_PS_MAX) / 2)
+ 

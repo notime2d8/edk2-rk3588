@@ -1,0 +1,66 @@
+From: Notime2d8
+Subject: [PATCH] feat(rk3588): power off by restarting into a wait for a key
+
+The RK806 switches on whenever its VDC pin is high. The Indiedroid Nova feeds
+VDC from its 5 V supply, so with power connected every power off, by DEV_OFF
+or by the pmic_sleep pin, ends in a restart.
+
+With RK3588_OFF_BY_RESTART=1 PSCI SYSTEM_OFF leaves a mark in the PMU0 GRF's
+OS registers and resets the SoC. The next boot stage (edk2-rockchip,
+RK3588Dxe's PowerOffWait.c) finds it before it starts anything and stays dark
+until a key is pressed. Default 0, so other boards are unchanged.
+
+SPDX-License-Identifier: BSD-3-Clause
+---
+--- a/plat/rockchip/rk3588/drivers/pmu/pmu.c
++++ b/plat/rockchip/rk3588/drivers/pmu/pmu.c
+@@ -1357,6 +1357,23 @@
+ {
+ 	rk3588_nvstore_flush(RK_NVSTORE_REASON_OFF);
+ 
++#if RK3588_OFF_BY_RESTART
++	for (uint32_t i = PMU0_GRF_OFF_MARK_FIRST; i <= PMU0_GRF_OFF_MARK_LAST; i++)
++		mmio_write_32(PMU0GRF_BASE + PMU0_GRF_OS_REGS(i), PMU0_GRF_OFF_MARK);
++	NOTICE("power off: restarting into the wait for a key, mark 0x%x\n",
++	       mmio_read_32(PMU0GRF_BASE + PMU0_GRF_OS_REGS(PMU0_GRF_OFF_MARK_FIRST)));
++
++	/*
++	 * Undo soc.c's reset output and width: a low RESETB makes the RK806
++	 * cycle every rail, and the mark goes with them. edk2 sets the width
++	 * back the same way for its maskrom restart.
++	 */
++	mmio_write_32(PMU1SGRF_BASE + PMU1SGRF_SOC_CON(0), 0x00070000);
++	mmio_write_32(PMU1GRF_BASE + PMU1GRF_SOC_CON(1), 0xffff0000);
++	dsb();
++	rockchip_soc_soft_reset();
++#endif
++
+ 	/* set pmic_sleep pin(gpio0_a2) to gpio mode */
+ 	mmio_write_32(PMU0IOC_BASE + 0, BITS_WITH_WMASK(0, 0xf, 8));
+ 
+--- a/plat/rockchip/rk3588/drivers/pmu/pmu.h
++++ b/plat/rockchip/rk3588/drivers/pmu/pmu.h
+@@ -121,6 +121,10 @@
+ /* PMU_GRF */
+ #define PMU0_GRF_SOC_CON(i)		((i) * 4)
+ #define PMU0_GRF_OS_REGS(i)		(0x80 + ((i) - 8) * 4)
++/* RK3588_OFF_BY_RESTART: "OFFM" in OS_REG9..12, read by edk2's PowerOffWait.c */
++#define PMU0_GRF_OFF_MARK_FIRST		9U
++#define PMU0_GRF_OFF_MARK_LAST		12U
++#define PMU0_GRF_OFF_MARK		0x4f46464dU
+ #define PMU1_GRF_SOC_CON(i)		((i) * 4)
+ #define PMU0_GRF_IO_RET_CON(i)		(0x20 + (i) * 4)
+ 
+--- a/plat/rockchip/rk3588/platform.mk
++++ b/plat/rockchip/rk3588/platform.mk
+@@ -101,3 +101,10 @@
+ PLAT_EXTRA_LD_SCRIPT	:=	1
+ TRNG_SUPPORT		:=	1
+ $(eval $(call add_define,PLAT_RK_CPU_RESET_EARLY))
++
++# PSCI SYSTEM_OFF restarts the chip with a mark that makes the next boot stage
++# stay dark until a key is pressed, for boards whose PMIC switches itself back
++# on after a power off. The boot stage has to know the mark. Off by default.
++RK3588_OFF_BY_RESTART		?= 0
++$(eval $(call assert_boolean,RK3588_OFF_BY_RESTART))
++$(eval $(call add_define,RK3588_OFF_BY_RESTART))

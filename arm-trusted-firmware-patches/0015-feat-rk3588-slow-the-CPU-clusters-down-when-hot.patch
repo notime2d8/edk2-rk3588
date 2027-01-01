@@ -1,0 +1,392 @@
+feat(rk3588): slow the CPU clusters down when they are hot
+
+Twice a second the CPPC poll timer looks at each cluster's own temperature
+sensor. From 85 C the cluster loses its fastest OPP every second, at 95 C it
+goes to the slowest at once, and below 78 C it gets one back every 5 s. It
+works without the OS. Domain 2 of RK_SIP_PERF_GET tells the speed left and of
+RK_SIP_PERF_SET lowers the temperature for a test.
+
+diff -u --recursive -N a/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.c b/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.c
+--- a/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.c	2026-12-23 11:57:45.057007553 -0600
++++ b/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.c	2026-12-23 11:58:21.134447211 -0600
+@@ -63,6 +63,14 @@
+  * at today: 1.000 V big, 0.950 V little, enforced again where the
+  * regulators are written.
+  *
++ * Heat
++ * ----
++ * Twice a second the poll timer looks at each cluster's own temperature
++ * sensor and, from 85 C, lowers the fastest OPP the cluster may have
++ * (rk3588_cpu_heat.h).  Here and not in the OS: Windows would need _PSV and
++ * a driver, and a timer in EL3 also runs while every core is kept busy.  The
++ * OS sees the lower rate in the delivered performance counter.
++ *
+  * Off until the normal-world firmware asks for it (RK_SIP_CPPC_ENABLE),
+  * which it does only when it installs the matching ACPI tables.
+  */
+@@ -89,6 +97,7 @@
+ 
+ #include "rk3588_clk.h"
+ #include "rk3588_cppc.h"
++#include "rk3588_cpu_heat.h"
+ 
+ /*
+  * Shared memory: page 14 of the 1 MiB BL31/normal-world share, mapped
+@@ -119,6 +128,10 @@
+ #define DOM_CUR_MHZ		0x18U
+ #define DOM_CUR_UV		0x1cU
+ 
++/* The TSADC as EDK2 leaves it: sampling every channel by itself. Only read. */
++#define TSADC_DATA(chn)		(0xfec00000U + 0x2cU + (chn) * 4U)
++#define TSADC_DATA_MASK		0x1ffU
++
+ #define PERF_LIMITED_DESIRED	(1U << 0)
+ 
+ #define CPPC_DOORBELL_DAT	(MAILBOX0_BASE + MAILBOX_B2A_DAT(RK3588_CPPC_MBOX_CHANNEL))
+@@ -160,6 +173,8 @@
+ #define DIAG_POLLED		0x58U	/* commands found by the poll */
+ #define DIAG_MAX_US		0x5cU	/* the longest command, us */
+ #define DIAG_POLL_STOPS		0x60U	/* times the poll timer was given up */
++#define DIAG_HEAT_CAP(d)	(0x68U + 4U * (d))	/* fastest allowed now, MHz */
++#define DIAG_HEAT_STEPS		0x74U	/* times heat moved a domain */
+ #define DIAG_ACK_RETRIES	0x64U	/* timer status still set after its clear */
+ 
+ /*
+@@ -263,6 +278,9 @@
+ 	int vsel_val;		/* the register as last written, -1 not known */
+ 	bool rail_broken;
+ 
++	uint32_t tsadc;		/* its temperature channel */
++	struct cpu_heat heat;
++
+ 	uint32_t desired;	/* last request handled, MHz */
+ 	uint32_t cur_mhz;
+ 	uint32_t cur_uv;	/* 0: not known */
+@@ -274,17 +292,17 @@
+ 	{
+ 		.name = "cpul", .clk_id = SCMI_CLK_CPUL,
+ 		.opps = cpul_opps, .opp_count = ARRAY_SIZE(cpul_opps),
+-		.uv_max = 950000, .rail = RAIL_RK806,
++		.uv_max = 950000, .rail = RAIL_RK806, .tsadc = 3U,
+ 	},
+ 	{
+ 		.name = "cpub01", .clk_id = SCMI_CLK_CPUB01,
+ 		.opps = cpub_opps, .opp_count = ARRAY_SIZE(cpub_opps),
+-		.uv_max = 1000000, .rail = RAIL_RK860X,
++		.uv_max = 1000000, .rail = RAIL_RK860X, .tsadc = 1U,
+ 	},
+ 	{
+ 		.name = "cpub23", .clk_id = SCMI_CLK_CPUB23,
+ 		.opps = cpub_opps, .opp_count = ARRAY_SIZE(cpub_opps),
+-		.uv_max = 1000000, .rail = RAIL_RK860X,
++		.uv_max = 1000000, .rail = RAIL_RK860X, .tsadc = 2U,
+ 	},
+ };
+ 
+@@ -293,6 +311,7 @@
+ static uint64_t cppc_last_cnt;
+ static uint64_t cppc_last_cmd_cnt;
+ static uint32_t cppc_poll_period = CPPC_POLL_FAST;
++static int32_t cpu_heat_trip = CPU_HEAT_TRIP_C;
+ 
+ static uint32_t dom_nominal(const struct cppc_domain *d)
+ {
+@@ -486,7 +505,23 @@
+ 	return &d->opps[d->opp_count - 1];
+ }
+ 
+-static void cppc_update_counters(void)
++/* The fastest OPP heat leaves the domain. */
++static const struct cppc_opp *dom_cap(const struct cppc_domain *d)
++{
++	return &d->opps[d->opp_count - 1U - d->heat.down];
++}
++
++static const struct cppc_opp *dom_target(const struct cppc_domain *d,
++					 uint32_t desired)
++{
++	const struct cppc_opp *opp = dom_pick(d, desired);
++	const struct cppc_opp *cap = dom_cap(d);
++
++	return (opp->mhz > cap->mhz) ? cap : opp;
++}
++
++/* The time since the last call at the rates since then; nothing the OS sees. */
++static void cppc_count(void)
+ {
+ 	uint64_t now = read_cntpct_el0();
+ 	uint64_t dt = now - cppc_last_cnt;
+@@ -495,12 +530,21 @@
+ 	cppc_last_cnt = now;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(domains); i++) {
++		domains[i].ref_ctr += dt * dom_nominal(&domains[i]);
++		domains[i].del_ctr += dt * domains[i].cur_mhz;
++	}
++}
++
++static void cppc_update_counters(void)
++{
++	uint32_t i;
++
++	cppc_count();
++
++	for (i = 0; i < ARRAY_SIZE(domains); i++) {
+ 		struct cppc_domain *d = &domains[i];
+ 		uintptr_t blk = DOM_BLOCK(i);
+ 
+-		d->ref_ctr += dt * dom_nominal(d);
+-		d->del_ctr += dt * d->cur_mhz;
+-
+ 		mmio_write_64(blk + DOM_REF_CTR, d->ref_ctr);
+ 		mmio_write_64(blk + DOM_DEL_CTR, d->del_ctr);
+ 		mmio_write_32(blk + DOM_CUR_MHZ, d->cur_mhz);
+@@ -524,7 +568,12 @@
+ 			continue;
+ 		}
+ 
+-		opp = dom_pick(d, desired);
++		opp = dom_target(d, desired);
++		if (opp->mhz < desired && opp == dom_cap(d) && d->heat.down != 0U) {
++			mmio_write_32(blk + DOM_LIMITED,
++				      mmio_read_32(blk + DOM_LIMITED) |
++				      PERF_LIMITED_DESIRED);
++		}
+ 		if (dom_apply(d, opp) != 0) {
+ 			WARN("CPPC: %s: %u MHz not applied, staying at %u MHz\n",
+ 			     d->name, opp->mhz, d->cur_mhz);
+@@ -625,6 +674,81 @@
+ 	return true;
+ }
+ 
++/*
++ * Heat, from the poll timer.  Writes nothing in the PCC page: the OS may be
++ * in the middle of a command there, and gets the counters with the next one.
++ */
++static void cppc_heat_tick(void)
++{
++	static uint64_t last;
++	uint64_t now = read_cntpct_el0();
++	uint32_t i;
++
++	if ((now - last) < (24000U * CPU_HEAT_PERIOD_MS)) {
++		return;
++	}
++
++	spin_lock(&cppc_lock);
++	last = now;
++	cppc_count();
++
++	for (i = 0; i < ARRAY_SIZE(domains); i++) {
++		struct cppc_domain *d = &domains[i];
++		uint32_t blind = 0U;
++		int32_t mc = 0;
++		bool valid, changed;
++
++		while (d->opps[d->opp_count - 1U - blind].mhz > CPU_HEAT_BLIND_MHZ) {
++			blind++;
++		}
++		valid = cpu_heat_mc(mmio_read_32(TSADC_DATA(d->tsadc)) &
++				    TSADC_DATA_MASK, &mc);
++		changed = cpu_heat_step(&d->heat, valid, mc, cpu_heat_trip,
++					d->opp_count - 1U, blind);
++
++		/* Not only on a change: a step that failed is tried again. */
++		if (changed || (d->heat.down != 0U && d->cur_mhz > dom_cap(d)->mhz)) {
++			uint32_t desired = d->desired;
++
++			if (desired == UINT32_MAX) {
++				desired = dom_nominal(d);
++			}
++			if (dom_apply(d, dom_target(d, desired)) != 0) {
++				diag_inc(DIAG_ERRORS);
++				/* A rail that no longer answers: the clock alone. */
++				if (d->cur_mhz > dom_cap(d)->mhz) {
++					(void)dom_set_rate(d, dom_cap(d)->mhz);
++				}
++			}
++			diag_inc(DIAG_HEAT_STEPS);
++			mmio_write_32(CPPC_DIAG_BASE + DIAG_CUR_MHZ(i), d->cur_mhz);
++			mmio_write_32(CPPC_DIAG_BASE + DIAG_CUR_UV(i), d->cur_uv);
++		}
++		mmio_write_32(CPPC_DIAG_BASE + DIAG_HEAT_CAP(i), dom_cap(d)->mhz);
++	}
++	spin_unlock(&cppc_lock);
++}
++
++int rk3588_cpu_heat_trip(uint32_t celsius)
++{
++	if (celsius < CPU_HEAT_TRIP_MIN_C || celsius > CPU_HEAT_TRIP_C) {
++		return RK_SIP_E_INVALID_PARAM;
++	}
++	cpu_heat_trip = (int32_t)celsius;
++	return RK_SIP_E_SUCCESS;
++}
++
++int rk3588_cpu_heat_get(uint32_t *little, uint32_t *big, uint32_t *celsius)
++{
++	if (!cppc_enabled) {
++		return RK_SIP_E_NOT_SUPPORTED;
++	}
++	*little = dom_cap(&domains[0])->mhz;
++	*big = MIN(dom_cap(&domains[1])->mhz, dom_cap(&domains[2])->mhz);
++	*celsius = (uint32_t)cpu_heat_trip;
++	return RK_SIP_E_SUCCESS;
++}
++
+ void rk3588_cppc_doorbell(void)
+ {
+ 	if (mmio_read_32(CPPC_DIAG_BASE + DIAG_MAGIC) == CPPC_DIAG_MAGIC) {
+@@ -707,6 +831,7 @@
+ 
+ 	diag_inc(DIAG_TICKS);
+ 	(void)cppc_service(true);
++	cppc_heat_tick();
+ 
+ 	/*
+ 	 * Poll every 500 us while the OS is sending commands, every 2 ms
+diff -u --recursive -N a/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.h b/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.h
+--- a/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.h	2026-12-23 11:57:45.058002186 -0600
++++ b/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.h	2026-12-23 11:57:45.060109261 -0600
+@@ -40,6 +40,17 @@
+ /* The doorbell interrupt: one PCC command. */
+ void rk3588_cppc_doorbell(void);
+ 
++/*
++ * Heat (rk3588_cpu_heat.h), as domain 2 of RK_SIP_PERF_SET and GET.
++ * SET: the temperature in C from which the clusters slow down, 30 to 85, for
++ *   a test: it can only be lowered from the 85 C every start begins with.
++ * GET: the fastest the little and the big cores may run at now, in MHz, and
++ *   that temperature.
++ */
++#define RK3588_PERF_CPU_HEAT	2U
++int rk3588_cpu_heat_trip(uint32_t celsius);
++int rk3588_cpu_heat_get(uint32_t *little, uint32_t *big, uint32_t *celsius);
++
+ /* Board hook: set an RK806 regulator, serialised with every other user. */
+ int rk3588_board_rk806_set_voltage(uint32_t reg_id, uint32_t microvolts);
+ 
+diff -u --recursive -N a/plat/rockchip/rk3588/drivers/cppc/rk3588_cpu_heat.h b/plat/rockchip/rk3588/drivers/cppc/rk3588_cpu_heat.h
+--- a/plat/rockchip/rk3588/drivers/cppc/rk3588_cpu_heat.h	1969-12-31 18:00:00.000000000 -0600
++++ b/plat/rockchip/rk3588/drivers/cppc/rk3588_cpu_heat.h	2026-12-23 11:57:45.060137564 -0600
+@@ -0,0 +1,100 @@
++/*
++ * Copyright (c) 2026, Notime2d8
++ *
++ * SPDX-License-Identifier: BSD-3-Clause
++ */
++
++#ifndef RK3588_CPU_HEAT_H
++#define RK3588_CPU_HEAT_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/*
++ * How far a CPU cluster may go while it is hot (rk3588_cppc.c).  One step
++ * per CPU_HEAT_PERIOD_MS.  From the trip (85 C, mainline's passive trip) one
++ * OPP down a second, 10 C above it the lowest OPP at once, and 7 C below it
++ * one OPP up every 5 s.  Without a usable reading for 5 s at most
++ * CPU_HEAT_BLIND_MHZ.  The trip can be lowered to test this, never raised.
++ */
++#define CPU_HEAT_PERIOD_MS	500U
++#define CPU_HEAT_TRIP_C		85
++#define CPU_HEAT_TRIP_MIN_C	30
++#define CPU_HEAT_FAR_C		10
++#define CPU_HEAT_COOL_C		7
++#define CPU_HEAT_DOWN_TICKS	2U
++#define CPU_HEAT_UP_TICKS	10U
++#define CPU_HEAT_BLIND_TICKS	10U
++#define CPU_HEAT_BLIND_MHZ	1608U
++
++struct cpu_heat {
++	uint32_t down;		/* OPPs taken off the top */
++	uint32_t hot_ticks;
++	uint32_t cool_ticks;
++	uint32_t blind_ticks;
++};
++
++/* rockchip_thermal.c rk3588_code_table, in mC; false: not a temperature. */
++static inline bool cpu_heat_mc(uint32_t code, int32_t *mc)
++{
++	if (code < 215U || code > 511U) {
++		return false;
++	}
++	if (code <= 285U) {
++		*mc = -40000 + (int32_t)(65000U * (code - 215U) / 70U);
++	} else if (code <= 350U) {
++		*mc = 25000 + (int32_t)(60000U * (code - 285U) / 65U);
++	} else if (code <= 395U) {
++		*mc = 85000 + (int32_t)(40000U * (code - 350U) / 45U);
++	} else {
++		*mc = 125000;
++	}
++	return true;
++}
++
++/*
++ * One step.  most: OPPs that can be taken off, blind: how many to take off
++ * without a reading.  True when h->down changed.
++ */
++static inline bool cpu_heat_step(struct cpu_heat *h, bool valid, int32_t mc,
++				 int32_t trip_c, uint32_t most, uint32_t blind)
++{
++	uint32_t was = h->down;
++
++	if (!valid) {
++		h->hot_ticks = 0U;
++		h->cool_ticks = 0U;
++		if (h->blind_ticks < CPU_HEAT_BLIND_TICKS) {
++			h->blind_ticks++;
++		} else if (h->down < blind) {
++			h->down = blind;
++		}
++		return h->down != was;
++	}
++	h->blind_ticks = 0U;
++
++	if (mc >= (trip_c + CPU_HEAT_FAR_C) * 1000) {
++		h->down = most;
++		h->hot_ticks = 0U;
++		h->cool_ticks = 0U;
++	} else if (mc >= trip_c * 1000) {
++		h->cool_ticks = 0U;
++		if (h->hot_ticks == 0U && h->down < most) {
++			h->down++;
++		}
++		h->hot_ticks = (h->hot_ticks + 1U) % CPU_HEAT_DOWN_TICKS;
++	} else if (mc < (trip_c - CPU_HEAT_COOL_C) * 1000 && h->down != 0U) {
++		h->hot_ticks = 0U;
++		if (++h->cool_ticks >= CPU_HEAT_UP_TICKS) {
++			h->down--;
++			h->cool_ticks = 0U;
++		}
++	} else {
++		h->hot_ticks = 0U;
++		h->cool_ticks = 0U;
++	}
++
++	return h->down != was;
++}
++
++#endif /* RK3588_CPU_HEAT_H */
+diff -u --recursive -N a/plat/rockchip/rk3588/plat_sip_calls.c b/plat/rockchip/rk3588/plat_sip_calls.c
+--- a/plat/rockchip/rk3588/plat_sip_calls.c	2026-12-23 11:57:45.059051683 -0600
++++ b/plat/rockchip/rk3588/plat_sip_calls.c	2026-12-23 11:57:45.061045479 -0600
+@@ -93,6 +93,16 @@
+ 		uint32_t set_mhz = 0U, now_mhz = 0U, uv = 0U;
+ 		int ret, got;
+ 
++		if (x1 == RK3588_PERF_CPU_HEAT) {
++			ret = (smc_fid == RK_SIP_PERF_SET) ?
++			      rk3588_cpu_heat_trip(x2) : RK_SIP_E_SUCCESS;
++			got = rk3588_cpu_heat_get(&set_mhz, &now_mhz, &uv);
++			if (got != RK_SIP_E_SUCCESS) {
++				SMC_RET1(handle, got);
++			}
++			SMC_RET4(handle, ret, set_mhz, now_mhz, uv);
++		}
++
+ 		ret = (smc_fid == RK_SIP_PERF_SET) ?
+ 		      rk3588_perf_set(x1, x2) : RK_SIP_E_SUCCESS;
+ 		got = rk3588_perf_get(x1, &set_mhz, &now_mhz, &uv);

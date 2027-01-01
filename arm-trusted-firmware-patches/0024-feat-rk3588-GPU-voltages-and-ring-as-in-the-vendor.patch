@@ -1,0 +1,293 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Notime2d8 <notime2d8@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 16:00:00 -0600
+Subject: [PATCH] feat(rk3588): GPU voltages and ring as in the vendor kernel
+
+The GPU ran 800, 900 and 1000 MHz at the voltages of the slowest chips,
+with its ring made longer until it was no faster than asked. The vendor
+kernel measures the chip once, picks one of six voltage levels and leaves
+the ring at one length. Do the same at the first call. An Indiedroid Nova
+gets 725, 775 and 825 mV and runs at 812, 916 and 1018 MHz, as under
+Android; before, 750, 800 and 850 mV gave 788, 880 and 986 MHz.
+
+---
+ .../rockchip/rk3588/drivers/perf/rk3588_perf.c     | 158 +++++++++++++++++----
+ .../rockchip/rk3588/drivers/perf/rk3588_perf.h     |   6 +-
+ 2 files changed, 136 insertions(+), 28 deletions(-)
+
+diff --git a/plat/rockchip/rk3588/drivers/perf/rk3588_perf.c b/plat/rockchip/rk3588/drivers/perf/rk3588_perf.c
+index abb52c3..94d0563 100644
+--- a/plat/rockchip/rk3588/drivers/perf/rk3588_perf.c
++++ b/plat/rockchip/rk3588/drivers/perf/rk3588_perf.c
+@@ -12,23 +12,26 @@
+  * already owns both, so one call here does the whole step: supply up before
+  * a faster clock, clock down before a lower supply.
+  *
+- * Rates and voltages are mainline's operating points (rk3588-opp.dtsi).  Up
+- * to 750 MHz the clock is a PLL divided down, so it is exact.  800, 900 and
+- * 1000 MHz come from the GPU's PVTPLL, a ring oscillator whose rate follows
+- * the supply and the chip.  TF-A's own table gives it one length for all,
+- * which ran 864 and 970 MHz on an Indiedroid Nova.  Here the ring is made
+- * longer until it measures no more than was asked for, before the GPU gets it.
++ * Up to 750 MHz the clock is a PLL divided down, so it is exact.  800, 900
++ * and 1000 MHz come from the PVTPLL, a ring oscillator whose rate follows the
++ * supply and the chip.
+  *
+- * The NPU has the same choice, with its own ring.  Its rate is counted at
++ * The GPU's works as under the vendor kernel: the ring always has TF-A's
++ * length, and a measurement at the first call says how fast the chip is and
++ * so which of six supplies brings the ring to a rate, a little above it (1018
++ * MHz for 1000 on an Indiedroid Nova).
++ *
++ * The NPU's supply is fixed, so its ring is made longer until it measures no
++ * more than was asked for, before the NPU gets it.  Its rate is counted at
+  * NPU GRF 0x50 (the vendor kernel's rockchip,pvtm-offset); TF-A's table says
+  * 0x24, which reads 0.
+  *
+  * Both also have a memory read margin that belongs to the supply: it is set
+  * as in the vendor kernel, before the supply goes down and after it went up.
+  *
+- * The GPU's supply never goes below what the firmware set at boot: the OS's
+- * graphics driver puts the GPU back on its own 750 MHz whenever it restarts,
+- * without telling anyone, and that has to be safe at any moment.  The NPU's
++ * The GPU's supply never goes below what 800 MHz needs: the OS's graphics
++ * driver puts the GPU back on its own 750 MHz whenever it restarts, without
++ * telling anyone, and that has to be safe at any moment.  The NPU's
+  * supply (an RK8602 on an I2C bus the OS drives) is not touched at all; only
+  * the rates it is high enough for are accepted.
+  *
+@@ -53,12 +56,35 @@
+ 
+ #include "rk3588_clk.h"
+ #include "rk3588_cppc.h"
++#include "rk3588_cpu_heat.h"
+ #include "rk3588_perf.h"
+ 
+-/* mainline's highest voltage for any GPU operating point */
++/* The highest voltage of any GPU operating point */
+ #define PERF_UV_MAX		850000U
+ #define PERF_UV_MIN		675000U
+ 
++/*
++ * How fast the chip is, as the vendor kernel finds it (rk3588s.dtsi
++ * gpu_opp_table, rockchip_opp_select.c): what the ring at its shortest counts
++ * at 750 mV, brought to 25 C, and one supply step less for every limit it
++ * reaches.  The count moves by a few MHz: a chip that close to a limit is
++ * taken for the slower kind.
++ */
++static const uint16_t perf_level_mhz[] = { 816U, 836U, 861U, 886U, 911U };
++#define PERF_LEVEL_UV		750000U
++#define PERF_LEVEL_US		1100U
++#define PERF_LEVEL_READS	8U
++#define PERF_LEVEL_SPARE_MHZ	5
++#define PERF_LEVEL_STEP_UV	12500U
++#define PERF_LEVEL_UV_MIN	700000U
++#define PERF_LEVEL_UNKNOWN	UINT32_MAX
++#define PERF_LEVEL_REF_C	25
++/* Below this no GPU supply is lower than PERF_LEVEL_UV (rockchip,low-temp) */
++#define PERF_COLD_C		15
++/* TSADC_DATA of the GPU's channel, as EDK2 leaves it: sampling by itself */
++#define PERF_GPU_TSADC		(0xfec00000U + 0x2cU + 5U * 4U)
++#define PERF_TSADC_MASK		0x1ffU
++
+ /* As rk3588_cppc.c: slower than the board's setting, to be on the safe side */
+ #define PERF_SLEW_UV_PER_US	3125U
+ #define PERF_SETTLE_US		20U
+@@ -89,11 +115,13 @@
+ #define PERF_NPU_GRF_GATE_REG	(CRU_BASE + 0x800U + 29U * 4U)
+ #define PERF_NPU_GRF_GATES	(WMSK_BIT(4) | WMSK_BIT(13))
+ 
+-/* The ring: TF-A's shortest length for both, and the register's limit */
++/* The ring: TF-A's length for these rates, and the register's limit */
+ #define PERF_RING_SHORTEST	12U
+ #define PERF_RING_LONGEST	0x3fU
+-/* It speeds up a little as the chip cools */
++/* The NPU's speeds up a little as the chip cools */
+ #define PERF_RING_SPARE_MHZ	8U
++/* The GPU's may be this part of a rate above it: the vendor's are up to 3% */
++#define PERF_RING_OVER		20U
+ /* The rate is counted over 1 us */
+ #define PERF_RING_MEASURE_US	5U
+ /*
+@@ -124,7 +152,7 @@ static const struct perf_opp perf_opps[] = {
+ 	{ 300, 675000, PERF_MUX_GPLL, 4 },	/* 297 */
+ 	{ 400, 675000, PERF_MUX_GPLL, 3 },	/* 396 */
+ 	{ 600, 675000, PERF_MUX_GPLL, 2 },	/* 594 */
+-	{ 750, 750000, PERF_MUX_CPLL, 2 },	/* 750 */
++	{ 750, 750000, PERF_MUX_CPLL, 2 },	/* 750, the vendor's 800 */
+ 	{ 800, 750000, PERF_PVTPLL, 0 },
+ 	{ 900, 800000, PERF_PVTPLL, 0 },
+ 	{ 1000, 850000, PERF_PVTPLL, 0 },
+@@ -179,6 +207,7 @@ static struct perf_domain perf_domains[] = {
+ 
+ static spinlock_t perf_lock;
+ static bool perf_enabled;
++static uint32_t perf_level = PERF_LEVEL_UNKNOWN;
+ static uint32_t perf_rail[2];
+ static uint32_t perf_npu_limit_uv = UINT32_MAX;
+ 
+@@ -290,6 +319,23 @@ static uint32_t perf_ring_count(const struct perf_domain *d)
+ 	return 0U;
+ }
+ 
++/* The most a ring may count for a rate */
++static uint32_t perf_ring_most(const struct perf_domain *d, uint32_t mhz)
++{
++	return d->fixed_uv ? mhz - PERF_RING_SPARE_MHZ :
++			     mhz + mhz / PERF_RING_OVER;
++}
++
++static void perf_ring_start(const struct perf_domain *d, uint32_t length)
++{
++	mmio_write_32(d->ring + PERF_PVTPLL_CON2, 0x00040000U);	/* gating interval */
++	mmio_write_32(d->ring + PERF_PVTPLL_CON0_L, BITS_WITH_WMASK(1U, 0x7U, 8));
++	mmio_write_32(d->ring + PERF_PVTPLL_CON0_H, BITS_WITH_WMASK(length, 0x3fU, 0));
++	mmio_write_32(d->ring + PERF_PVTPLL_CON1, 24U);		/* count for 1 us */
++	mmio_write_32(d->ring + PERF_PVTPLL_CON0_L, BITS_WITH_WMASK(1U, 0x1U, 1));
++	mmio_write_32(d->ring + PERF_PVTPLL_CON0_L, BITS_WITH_WMASK(1U, 0x1U, 0));
++}
++
+ /*
+  * The next length to try.  The GPU's go one by one; the NPU's take over 2 ms
+  * each, so it goes to one short of where the rate should fit (it goes with
+@@ -310,26 +356,21 @@ static uint32_t perf_next_length(const struct perf_domain *d, uint32_t length,
+ 
+ /*
+  * To the ring, at the supply it will run with.  The GPU or NPU is on a PLL
+- * meanwhile, so it never sees a rate that is too high.
++ * meanwhile, so it never sees a rate that is too high.  The GPU's first
++ * length fits unless the chip could not be measured.
+  */
+ static int perf_to_ring(const struct perf_domain *d, uint32_t mhz)
+ {
+ 	uint32_t length, now;
+ 
+-	mmio_write_32(d->ring + PERF_PVTPLL_CON2, 0x00040000U);	/* gating interval */
+-	mmio_write_32(d->ring + PERF_PVTPLL_CON0_L, BITS_WITH_WMASK(1U, 0x7U, 8));
+-	mmio_write_32(d->ring + PERF_PVTPLL_CON1, 24U);		/* count for 1 us */
+-
+ 	for (length = PERF_RING_SHORTEST; length <= PERF_RING_LONGEST;
+ 	     length = perf_next_length(d, length, now, mhz)) {
+-		mmio_write_32(d->ring + PERF_PVTPLL_CON0_H, BITS_WITH_WMASK(length, 0x3fU, 0));
+-		mmio_write_32(d->ring + PERF_PVTPLL_CON0_L, BITS_WITH_WMASK(1U, 0x1U, 1));
+-		mmio_write_32(d->ring + PERF_PVTPLL_CON0_L, BITS_WITH_WMASK(1U, 0x1U, 0));
++		perf_ring_start(d, length);
+ 		now = perf_ring_count(d);
+ 		if (now == 0U) {
+ 			break;		/* it does not run */
+ 		}
+-		if (now + PERF_RING_SPARE_MHZ <= mhz) {
++		if (now <= perf_ring_most(d, mhz)) {
+ 			mmio_write_32(d->pvt_reg, BIT_WITH_WMSK(d->pvt_bit));
+ 			udelay(1);
+ 			if (!d->fixed_uv) {
+@@ -381,6 +422,66 @@ static int perf_set_supply(struct perf_domain *d, uint32_t uv)
+ 	return perf_margin(d, uv);
+ }
+ 
++/* The GPU's temperature; without a reading the one that changes nothing */
++static int32_t perf_gpu_c(void)
++{
++	int32_t mc;
++
++	return cpu_heat_mc(mmio_read_32(PERF_GPU_TSADC) & PERF_TSADC_MASK, &mc) ?
++	       mc / 1000 : PERF_LEVEL_REF_C;
++}
++
++/*
++ * Once, with the GPU on a PLL rate that any supply here allows: how fast the
++ * chip is.  A ring that does not run leaves the highest supplies.
++ */
++static void perf_find_level(struct perf_domain *d)
++{
++	uint32_t now, least = UINT32_MAX, i;
++	int32_t mhz;
++
++	if (d->fixed_uv || perf_level != PERF_LEVEL_UNKNOWN ||
++	    perf_set_supply(d, PERF_LEVEL_UV) != 0) {
++		return;
++	}
++
++	perf_ring_start(d, PERF_RING_SHORTEST);
++	for (i = 0U; i < PERF_LEVEL_READS; i++) {
++		udelay(PERF_LEVEL_US);
++		now = perf_ring_mhz(d);
++		least = MIN(least, now);
++	}
++
++	mhz = (int32_t)least - PERF_LEVEL_SPARE_MHZ -
++	      (perf_gpu_c() - PERF_LEVEL_REF_C) * 135 / 1000;	/* rockchip,pvtm-temp-prop */
++
++	perf_level = 0U;
++	while (perf_level < ARRAY_SIZE(perf_level_mhz) &&
++	       mhz >= (int32_t)perf_level_mhz[perf_level]) {
++		perf_level++;
++	}
++	d->uv_floor = MIN(d->uv_floor, PERF_LEVEL_UV - perf_level * PERF_LEVEL_STEP_UV);
++	d->uv_floor = MAX(d->uv_floor, PERF_LEVEL_UV_MIN);
++}
++
++/* The supply of an operating point on this chip */
++static uint32_t perf_opp_uv(const struct perf_domain *d, const struct perf_opp *opp)
++{
++	uint32_t uv = opp->uv;
++
++	if (d->fixed_uv) {
++		return d->uv;
++	}
++	if (opp->uv >= PERF_LEVEL_UV && perf_level != PERF_LEVEL_UNKNOWN) {
++		uv = MAX(uv - perf_level * PERF_LEVEL_STEP_UV, PERF_LEVEL_UV_MIN);
++	}
++	if (perf_gpu_c() < PERF_COLD_C) {
++		uv = MAX(uv, PERF_LEVEL_UV);
++	}
++
++	return MAX(uv, d->uv_floor);
++}
++
+ static struct perf_domain *perf_domain_get(uint32_t domain)
+ {
+ 	if (!perf_enabled || domain >= ARRAY_SIZE(perf_domains) ||
+@@ -425,11 +526,16 @@ int rk3588_perf_set(uint32_t domain, uint32_t mhz)
+ 		mmio_write_32(PERF_NPU_GRF_GATE_REG, PERF_NPU_GRF_GATES);
+ 	}
+ 
+-	uv = d->fixed_uv ? d->uv : MAX(opp->uv, d->uv_floor);
+-	if (opp->mux == PERF_PVTPLL) {
+-		/* A PLL rate that any supply here allows, then the ring at its own. */
++	if (opp->mux == PERF_PVTPLL ||
++	    (!d->fixed_uv && perf_level == PERF_LEVEL_UNKNOWN)) {
++		/* A PLL rate that any supply here allows, to use the ring. */
+ 		perf_to_pll(d, &perf_opps[PERF_OPP_PARK]);
+ 		d->set_mhz = perf_opps[PERF_OPP_PARK].mhz;
++		perf_find_level(d);
++	}
++
++	uv = perf_opp_uv(d, opp);
++	if (opp->mux == PERF_PVTPLL) {
+ 		ret = perf_set_supply(d, uv);
+ 		if (ret == 0) {
+ 			ret = perf_to_ring(d, mhz);
+diff --git a/plat/rockchip/rk3588/drivers/perf/rk3588_perf.h b/plat/rockchip/rk3588/drivers/perf/rk3588_perf.h
+index 8dc3039..ac2cf3e 100644
+--- a/plat/rockchip/rk3588/drivers/perf/rk3588_perf.h
++++ b/plat/rockchip/rk3588/drivers/perf/rk3588_perf.h
+@@ -17,11 +17,13 @@
+  *   x1  the RK806 regulator of vdd_gpu_s0 (rk806.h MASTER_BUCKn)
+  *   x2  the one of vdd_gpu_mem_s0, or RK3588_PERF_NO_RAIL where the board
+  *       feeds both from x1
+- *   x3  the voltage the firmware set both to, uV: never less than this
++ *   x3  the voltage the firmware set both to, uV; the first SET may lower it
++ *       to what this chip needs
+  *   x4  vdd_npu_s0 in uV, which stays as it is; 0: no NPU control
+  * With x1 RK3588_PERF_NO_RAIL, at any time: vdd_npu_s0 is only x4 uV, or 0:
+  * not known.  It can only lower what the other call says.
+- * RK_SIP_PERF_SET: x1 domain, x2 MHz (exactly an offered rate)
++ * RK_SIP_PERF_SET: x1 domain, x2 MHz (exactly an offered rate; the GPU's 800,
++ *   900 and 1000 may run up to 5% faster)
+  * RK_SIP_PERF_GET: x1 domain
+  *   Both return 0 or an RK_SIP_E_* error, then the rate last set in MHz (0:
+  *   none), the clock now in MHz, and the supply in uV.
+-- 
+2.53.0
+

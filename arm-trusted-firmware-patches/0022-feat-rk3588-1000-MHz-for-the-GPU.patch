@@ -1,0 +1,218 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Notime2d8 <notime2d8@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:30:00 -0600
+Subject: [PATCH] feat(rk3588): 1000 MHz for the GPU
+
+The vendor kernel runs the GPU at up to 1000 MHz. Offer it here too, from
+the GPU's ring at 850 mV. The GPU now also gets the memory read margin
+that belongs to its supply, as the NPU does: before the supply goes down
+and after it went up. RK_SIP_PERF_GET with RK3588_PERF_FASTEST returns the
+fastest rate, so that an OS can tell this firmware from one that ends at
+900 MHz.
+
+---
+ plat/rockchip/rk3588/drivers/perf/rk3588_perf.c | 75 +++++++++++++++----------
+ plat/rockchip/rk3588/drivers/perf/rk3588_perf.h |  3 +
+ 2 files changed, 48 insertions(+), 30 deletions(-)
+
+diff --git a/plat/rockchip/rk3588/drivers/perf/rk3588_perf.c b/plat/rockchip/rk3588/drivers/perf/rk3588_perf.c
+index 1540864..abb52c3 100644
+--- a/plat/rockchip/rk3588/drivers/perf/rk3588_perf.c
++++ b/plat/rockchip/rk3588/drivers/perf/rk3588_perf.c
+@@ -13,16 +13,18 @@
+  * a faster clock, clock down before a lower supply.
+  *
+  * Rates and voltages are mainline's operating points (rk3588-opp.dtsi).  Up
+- * to 750 MHz the clock is a PLL divided down, so it is exact.  800 and 900
+- * MHz come from the GPU's PVTPLL, a ring oscillator whose rate follows the
+- * supply and the chip.  TF-A's own table gives it one length for both, which
+- * ran 864 and 970 MHz on an Indiedroid Nova.  Here the ring is made longer
+- * until it measures no more than was asked for, before the GPU gets it.
++ * to 750 MHz the clock is a PLL divided down, so it is exact.  800, 900 and
++ * 1000 MHz come from the GPU's PVTPLL, a ring oscillator whose rate follows
++ * the supply and the chip.  TF-A's own table gives it one length for all,
++ * which ran 864 and 970 MHz on an Indiedroid Nova.  Here the ring is made
++ * longer until it measures no more than was asked for, before the GPU gets it.
+  *
+  * The NPU has the same choice, with its own ring.  Its rate is counted at
+  * NPU GRF 0x50 (the vendor kernel's rockchip,pvtm-offset); TF-A's table says
+- * 0x24, which reads 0.  Its supply does not move, so the ring gets the memory
+- * read margin the vendor kernel sets for that voltage before it is used.
++ * 0x24, which reads 0.
++ *
++ * Both also have a memory read margin that belongs to the supply: it is set
++ * as in the vendor kernel, before the supply goes down and after it went up.
+  *
+  * The GPU's supply never goes below what the firmware set at boot: the OS's
+  * graphics driver puts the GPU back on its own 750 MHz whenever it restarts,
+@@ -75,11 +77,14 @@
+ #define PERF_PVTPLL_CON1	0x08U
+ #define PERF_PVTPLL_CON2	0x0cU
+ 
+-/* Memory read margin, [4:2] of three NPU GRF registers (rknpu_devfreq.c) */
+-#define PERF_NPU_MARGIN(i)	(NPUGRF_BASE + 4U * (i))
+-#define PERF_NPU_MARGIN_REGS	3U
+-#define PERF_NPU_MARGIN_SHIFT	2U
+-#define PERF_NPU_MARGIN_MASK	(0x7U << PERF_NPU_MARGIN_SHIFT)
++/*
++ * Memory read margin, [4:2] of three NPU GRF registers (rknpu_devfreq.c) and
++ * of two GPU GRF ones (mali_kbase_config_rk.c)
++ */
++#define PERF_NPU_MARGIN		(NPUGRF_BASE + 0x00U)
++#define PERF_GPU_MARGIN		(GPUGRF_BASE + 0x24U)
++#define PERF_MARGIN_SHIFT	2U
++#define PERF_MARGIN_MASK	(0x7U << PERF_MARGIN_SHIFT)
+ /* CLKGATE_CON(29): pclk_npu_root and pclk_npu_grf, 1 = off */
+ #define PERF_NPU_GRF_GATE_REG	(CRU_BASE + 0x800U + 29U * 4U)
+ #define PERF_NPU_GRF_GATES	(WMSK_BIT(4) | WMSK_BIT(13))
+@@ -122,7 +127,7 @@ static const struct perf_opp perf_opps[] = {
+ 	{ 750, 750000, PERF_MUX_CPLL, 2 },	/* 750 */
+ 	{ 800, 750000, PERF_PVTPLL, 0 },
+ 	{ 900, 800000, PERF_PVTPLL, 0 },
+-	{ 1000, 850000, PERF_PVTPLL, 0 },	/* the NPU alone */
++	{ 1000, 850000, PERF_PVTPLL, 0 },
+ };
+ 
+ #define PERF_OPP_PARK	2U
+@@ -138,6 +143,9 @@ struct perf_domain {
+ 	uint32_t pvt_bit;
+ 	uintptr_t ring;
+ 	uintptr_t ring_status;
++	/* its first memory read margin register, and how many it has */
++	uintptr_t margin;
++	uint32_t margin_regs;
+ 
+ 	bool offered;
+ 	bool fixed_uv;		/* the NPU */
+@@ -154,7 +162,8 @@ static struct perf_domain perf_domains[] = {
+ 		.mux_shift = 5, .div_shift = 0,
+ 		.pvt_reg = CRU_BASE + CRU_CLKSEL_CON(158), .pvt_bit = 14,
+ 		.ring = PERF_GPU_PVTPLL, .ring_status = PERF_GPU_PVTPLL_STATUS,
+-		.max_mhz = 900U,
++		.margin = PERF_GPU_MARGIN, .margin_regs = 2U,
++		.max_mhz = 1000U,
+ 	},
+ 	{
+ 		.repair_bit = BIT_32(2),
+@@ -162,6 +171,7 @@ static struct perf_domain perf_domains[] = {
+ 		.mux_shift = 7, .div_shift = 2,
+ 		.pvt_reg = CRU_BASE + CRU_CLKSEL_CON(74), .pvt_bit = 0,
+ 		.ring = PERF_NPU_PVTPLL, .ring_status = PERF_NPU_PVTPLL_STATUS,
++		.margin = PERF_NPU_MARGIN, .margin_regs = 3U,
+ 		.fixed_uv = true,
+ 		.max_mhz = 1000U,
+ 	},
+@@ -233,20 +243,20 @@ static void perf_to_pll(const struct perf_domain *d, const struct perf_opp *opp)
+ }
+ 
+ /*
+- * The NPU's memory read margin for its supply, the vendor kernel's
++ * The memory read margin for a supply, the vendor kernel's
+  * volt-mem-read-margin.  Its registers have no write mask.
+  */
+-static int perf_npu_margin(uint32_t uv)
++static int perf_margin(const struct perf_domain *d, uint32_t uv)
+ {
+ 	uint32_t margin = (uv >= 855000U) ? 1U : (uv >= 765000U) ? 2U : 3U;
+ 	uint32_t i, val;
+ 
+-	for (i = 0U; i < PERF_NPU_MARGIN_REGS; i++) {
+-		val = mmio_read_32(PERF_NPU_MARGIN(i)) & ~PERF_NPU_MARGIN_MASK;
+-		val |= margin << PERF_NPU_MARGIN_SHIFT;
+-		mmio_write_32(PERF_NPU_MARGIN(i), val);
+-		if ((mmio_read_32(PERF_NPU_MARGIN(i)) & PERF_NPU_MARGIN_MASK) !=
+-		    (margin << PERF_NPU_MARGIN_SHIFT)) {
++	for (i = 0U; i < d->margin_regs; i++) {
++		val = mmio_read_32(d->margin + 4U * i) & ~PERF_MARGIN_MASK;
++		val |= margin << PERF_MARGIN_SHIFT;
++		mmio_write_32(d->margin + 4U * i, val);
++		if ((mmio_read_32(d->margin + 4U * i) & PERF_MARGIN_MASK) !=
++		    (margin << PERF_MARGIN_SHIFT)) {
+ 			return -EIO;
+ 		}
+ 	}
+@@ -339,13 +349,15 @@ static int perf_to_ring(const struct perf_domain *d, uint32_t mhz)
+ 	return -EIO;
+ }
+ 
++/* The supply, and the margin for the lower one of the old and the new first */
+ static int perf_set_supply(struct perf_domain *d, uint32_t uv)
+ {
+ 	uint32_t i;
+ 	int ret;
+ 
+-	if (uv == d->uv) {
+-		return 0;
++	ret = perf_margin(d, MIN(uv, d->uv));
++	if (ret != 0 || uv == d->uv) {
++		return ret;
+ 	}
+ 
+ 	for (i = 0U; i < ARRAY_SIZE(perf_rail); i++) {
+@@ -366,7 +378,7 @@ static int perf_set_supply(struct perf_domain *d, uint32_t uv)
+ 		udelay(PERF_DRAIN_US);
+ 	}
+ 	d->uv = uv;
+-	return 0;
++	return perf_margin(d, uv);
+ }
+ 
+ static struct perf_domain *perf_domain_get(uint32_t domain)
+@@ -418,7 +430,7 @@ int rk3588_perf_set(uint32_t domain, uint32_t mhz)
+ 		/* A PLL rate that any supply here allows, then the ring at its own. */
+ 		perf_to_pll(d, &perf_opps[PERF_OPP_PARK]);
+ 		d->set_mhz = perf_opps[PERF_OPP_PARK].mhz;
+-		ret = d->fixed_uv ? perf_npu_margin(uv) : perf_set_supply(d, uv);
++		ret = perf_set_supply(d, uv);
+ 		if (ret == 0) {
+ 			ret = perf_to_ring(d, mhz);
+ 		}
+@@ -433,10 +445,9 @@ int rk3588_perf_set(uint32_t domain, uint32_t mhz)
+ 		if (ret != 0) {
+ 			goto out;
+ 		}
+-	}
+-	if (d->fixed_uv) {
++	} else {
+ 		/* These rates also run with the margin the reset left. */
+-		(void)perf_npu_margin(uv);
++		(void)perf_margin(d, d->uv);
+ 	}
+ 	perf_to_pll(d, opp);
+ 	d->set_mhz = mhz;
+@@ -454,11 +465,15 @@ out:
+ int rk3588_perf_get(uint32_t domain, uint32_t *set_mhz, uint32_t *now_mhz,
+ 		    uint32_t *uv)
+ {
+-	struct perf_domain *d = perf_domain_get(domain);
++	struct perf_domain *d = perf_domain_get(domain & ~RK3588_PERF_FASTEST);
+ 
+ 	if (d == NULL) {
+ 		return RK_SIP_E_NOT_SUPPORTED;
+ 	}
++	if ((domain & RK3588_PERF_FASTEST) != 0U) {
++		*set_mhz = d->max_mhz;
++		return RK_SIP_E_SUCCESS;
++	}
+ 
+ 	spin_lock(&perf_lock);
+ 	*set_mhz = d->set_mhz;
+diff --git a/plat/rockchip/rk3588/drivers/perf/rk3588_perf.h b/plat/rockchip/rk3588/drivers/perf/rk3588_perf.h
+index e719b24..8dc3039 100644
+--- a/plat/rockchip/rk3588/drivers/perf/rk3588_perf.h
++++ b/plat/rockchip/rk3588/drivers/perf/rk3588_perf.h
+@@ -25,8 +25,11 @@
+  * RK_SIP_PERF_GET: x1 domain
+  *   Both return 0 or an RK_SIP_E_* error, then the rate last set in MHz (0:
+  *   none), the clock now in MHz, and the supply in uV.
++ *   GET with RK3588_PERF_FASTEST added to the domain returns the fastest rate
++ *   instead; firmware without it, where the GPU ends at 900, refuses.
+  */
+ #define RK3588_PERF_NO_RAIL	0xffffffffU
++#define RK3588_PERF_FASTEST	0x100U
+ 
+ int rk3588_perf_enable(uint32_t gpu_rail, uint32_t gpu_mem_rail,
+ 		       uint32_t gpu_uv, uint32_t npu_uv);
+-- 
+2.53.0
+

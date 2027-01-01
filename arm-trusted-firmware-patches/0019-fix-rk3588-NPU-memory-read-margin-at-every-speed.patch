@@ -1,0 +1,44 @@
+From 3021cca0a19231600692d8ddae352a8a892a0d53 Mon Sep 17 00:00:00 2001
+From: Notime2d8 <notime2d8@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:27:46 -0600
+Subject: [PATCH] fix(rk3588): NPU memory read margin at every speed
+
+The vendor kernel sets the memory read margin for the NPU's supply at
+every speed. This was done for 800 MHz and more only, so at 300 to
+750 MHz the NPU ran with the margin the reset left, or with the last
+one set. Set it there too. Those speeds have worked without it, so a
+margin that does not take is no reason to refuse them.
+
+---
+ plat/rockchip/rk3588/drivers/perf/rk3588_perf.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/plat/rockchip/rk3588/drivers/perf/rk3588_perf.c b/plat/rockchip/rk3588/drivers/perf/rk3588_perf.c
+index 64df49e..735cd28 100644
+--- a/plat/rockchip/rk3588/drivers/perf/rk3588_perf.c
++++ b/plat/rockchip/rk3588/drivers/perf/rk3588_perf.c
+@@ -406,8 +406,8 @@ int rk3588_perf_set(uint32_t domain, uint32_t mhz)
+ 		ret = -EIO;
+ 		goto out;
+ 	}
+-	if (d->fixed_uv && opp->mux == PERF_PVTPLL) {
+-		/* ... and without its bus clock */
++	if (d->fixed_uv) {
++		/* ... and its GRF without the bus clock */
+ 		mmio_write_32(PERF_NPU_GRF_GATE_REG, PERF_NPU_GRF_GATES);
+ 	}
+ 
+@@ -432,6 +432,10 @@ int rk3588_perf_set(uint32_t domain, uint32_t mhz)
+ 			goto out;
+ 		}
+ 	}
++	if (d->fixed_uv) {
++		/* These rates also run with the margin the reset left. */
++		(void)perf_npu_margin(uv);
++	}
+ 	perf_to_pll(d, opp);
+ 	d->set_mhz = mhz;
+ 	ret = 0;
+-- 
+2.53.0
+

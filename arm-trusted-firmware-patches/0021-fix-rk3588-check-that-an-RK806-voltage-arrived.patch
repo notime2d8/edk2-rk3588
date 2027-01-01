@@ -1,0 +1,86 @@
+From 5aa0fb1c603b5ec6bd45c32a42dc3a7e9596dafb Mon Sep 17 00:00:00 2001
+From: Notime2d8 <notime2d8@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 20:39:59 -0600
+Subject: [PATCH] fix(rk3588): check that an RK806 voltage arrived
+
+A write lost on the SPI bus was reported as success, and the clock went
+up on the old voltage. Compare what reads back, try again, and return an
+error when it stays different. The callers then no longer count on the
+voltage they had before.
+
+---
+ plat/rockchip/common/drivers/rk806/rk806.c    | 25 ++++++++++++++-----
+ .../rk3588/drivers/cppc/rk3588_cppc.c         |  2 ++
+ .../rk3588/drivers/perf/rk3588_perf.c         |  2 ++
+ 3 files changed, 23 insertions(+), 6 deletions(-)
+
+diff --git a/plat/rockchip/common/drivers/rk806/rk806.c b/plat/rockchip/common/drivers/rk806/rk806.c
+index 2451525..009436f 100644
+--- a/plat/rockchip/common/drivers/rk806/rk806.c
++++ b/plat/rockchip/common/drivers/rk806/rk806.c
+@@ -184,17 +184,30 @@ static int pmic_reg_write(struct rk806_regulator *dev, uint32_t cs_id,
+ static int pmic_clrsetbits(struct rk806_regulator *dev, uint32_t cs_id,
+ 			   uint32_t reg, uint32_t clr, uint32_t set)
+ {
+-	uint8_t byte;
++	uint8_t byte, want;
++	uint32_t tries;
+ 	int ret;
+ 
+ 	ret = pmic_reg_read(dev, cs_id, reg, &byte);
+-	if (ret < 0)
++	if (ret != 0)
+ 		return ret;
+-	byte = (ret & ~clr) | set;
++	want = (byte & ~clr) | set;
++
++	/* A write that did not arrive is tried again, a dead bus is not. */
++	for (tries = 0U; tries < 3U; tries++) {
++		ret = pmic_reg_write(dev, cs_id, reg, &want);
++		if (ret != 0)
++			return ret;
++		ret = pmic_reg_read(dev, cs_id, reg, &byte);
++		if (ret != 0)
++			return ret;
++		if (byte == want)
++			return 0;
++	}
+ 
+-	pmic_reg_write(dev, cs_id, reg, &byte);
+-	ret = pmic_reg_read(dev, cs_id, reg, &byte);
+-	return ret;
++	ERROR("%s: cs_id=%d reg(0x%x) is %x, not %x\n",
++	      __func__, cs_id, reg, byte, want);
++	return -EIO;
+ }
+ 
+ static const struct rk8xx_reg_info *get_buck_reg(uint32_t num, uint32_t uvolt)
+diff --git a/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.c b/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.c
+index 9bebb83..45708a3 100644
+--- a/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.c
++++ b/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.c
+@@ -409,6 +409,8 @@ static int dom_set_voltage(struct cppc_domain *d, uint32_t uv)
+ 	}
+ 
+ 	if (ret != 0) {
++		/* The old voltage or the new one: not known. */
++		d->cur_uv = 0U;
+ 		return ret;
+ 	}
+ 
+diff --git a/plat/rockchip/rk3588/drivers/perf/rk3588_perf.c b/plat/rockchip/rk3588/drivers/perf/rk3588_perf.c
+index 735cd28..1540864 100644
+--- a/plat/rockchip/rk3588/drivers/perf/rk3588_perf.c
++++ b/plat/rockchip/rk3588/drivers/perf/rk3588_perf.c
+@@ -354,6 +354,8 @@ static int perf_set_supply(struct perf_domain *d, uint32_t uv)
+ 		}
+ 		ret = rk3588_board_rk806_set_voltage(perf_rail[i], uv);
+ 		if (ret != 0) {
++			/* The old voltage or the new one: count on the lower. */
++			d->uv = MIN(d->uv, uv);
+ 			return ret;
+ 		}
+ 	}
+-- 
+2.53.0
+

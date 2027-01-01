@@ -1,0 +1,281 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Notime2d8 <notime2d8@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 13:00:00 -0600
+Subject: [PATCH] feat(rk3588): processor memory read margins
+
+The vendor kernel gives the memories of the CPU clusters and of the DSU a
+read margin that belongs to their supply. Here they kept the slowest one,
+the reset value, at every speed. Set it with each CPPC step: for the lower
+one of the old and the new voltage before the supply moves, for the new
+one after it has arrived. The first step, where the voltage is not known,
+goes through the slowest clock.
+
+---
+ plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.c | 153 +++++++++++++++++++++---
+ 1 file changed, 134 insertions(+), 19 deletions(-)
+
+diff --git a/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.c b/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.c
+index 45708a3..8cca3ab 100644
+--- a/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.c
++++ b/plat/rockchip/rk3588/drivers/cppc/rk3588_cppc.c
+@@ -63,6 +63,14 @@
+  * at today: 1.000 V big, 0.950 V little, enforced again where the
+  * regulators are written.
+  *
++ * Memory read margin
++ * ------------------
++ * The clusters' memories (and the DSU's, on the little cores' supply) have a
++ * read margin that belongs to the supply: 4, the reset value, works at every
++ * voltage, a smaller one is faster and needs a higher one.  As in the vendor
++ * kernel it is set for the new voltage before the supply goes down and after
++ * it went up, so it always fits the lower of the two.
++ *
+  * Heat
+  * ----
+  * Twice a second the poll timer looks at each cluster's own temperature
+@@ -90,6 +98,7 @@
+ #include <plat/common/platform.h>
+ #include <platform_def.h>
+ 
++#include <plat_private.h>
+ #include <rk_i2c.h>
+ #include <rockchip_sip_svc.h>
+ #include <scmi_clock.h>
+@@ -230,6 +239,27 @@ static const uintptr_t i2c_bases[I2C_BUS_COUNT] = {
+ 	0xfead0000, 0xfec80000, 0xfec90000, 0xfeca0000,
+ };
+ 
++/* rk3588_cpu_set_read_margin in the vendor kernel's rockchip-cpufreq.c */
++#define MARGIN_SLOWEST		4U
++#define MARGIN_SHIFT		2U
++#define MARGIN_CORE_REGS	3U
++#define MARGIN_CORE_LATCH	0x30U
++#define MARGIN_CORE_LATCH_BIT	5U
++#define MARGIN_DSU_LATCH	0x18U
++#define MARGIN_DSU_LATCH_BIT	14U
++
++/* A core cluster's GRF has the first three, the DSU's all. */
++static const struct {
++	uint32_t reg;
++	uint32_t mask;
++} margin_regs[] = {
++	{ 0x20U, 0x1cU },
++	{ 0x28U, 0x3cU },
++	{ 0x2cU, 0x3cU },
++	{ 0x30U, 0x1cU },
++	{ 0x38U, 0x1cU },
++};
++
+ struct cppc_opp {
+ 	uint32_t mhz;
+ 	uint32_t uv;
+@@ -278,6 +308,10 @@ struct cppc_domain {
+ 	int vsel_val;		/* the register as last written, -1 not known */
+ 	bool rail_broken;
+ 
++	uintptr_t grf;
++	uintptr_t dsu_grf;	/* 0: not on this supply */
++	uint32_t margin;	/* memory read margin, 0 not known */
++
+ 	uint32_t tsadc;		/* its temperature channel */
+ 	struct cpu_heat heat;
+ 
+@@ -293,16 +327,19 @@ static struct cppc_domain domains[] = {
+ 		.name = "cpul", .clk_id = SCMI_CLK_CPUL,
+ 		.opps = cpul_opps, .opp_count = ARRAY_SIZE(cpul_opps),
+ 		.uv_max = 950000, .rail = RAIL_RK806, .tsadc = 3U,
++		.grf = LITCOREGRF_BASE, .dsu_grf = DSUGRF_BASE,
+ 	},
+ 	{
+ 		.name = "cpub01", .clk_id = SCMI_CLK_CPUB01,
+ 		.opps = cpub_opps, .opp_count = ARRAY_SIZE(cpub_opps),
+ 		.uv_max = 1000000, .rail = RAIL_RK860X, .tsadc = 1U,
++		.grf = BIGCORE0GRF_BASE,
+ 	},
+ 	{
+ 		.name = "cpub23", .clk_id = SCMI_CLK_CPUB23,
+ 		.opps = cpub_opps, .opp_count = ARRAY_SIZE(cpub_opps),
+ 		.uv_max = 1000000, .rail = RAIL_RK860X, .tsadc = 2U,
++		.grf = BIGCORE1GRF_BASE,
+ 	},
+ };
+ 
+@@ -390,6 +427,68 @@ static int rk860x_set(struct cppc_domain *d, uint32_t uv)
+ 	return ret;
+ }
+ 
++static bool margin_is(uintptr_t grf, uint32_t regs, uint32_t margin)
++{
++	uint32_t i;
++
++	for (i = 0U; i < regs; i++) {
++		if ((mmio_read_32(grf + margin_regs[i].reg) & margin_regs[i].mask) !=
++		    (margin << MARGIN_SHIFT)) {
++			return false;
++		}
++	}
++
++	return true;
++}
++
++static void margin_write(uintptr_t grf, uint32_t regs, uint32_t latch,
++			 uint32_t bit, uint32_t margin)
++{
++	uint32_t i;
++
++	for (i = 0U; i < regs; i++) {
++		mmio_write_32(grf + margin_regs[i].reg,
++			      (margin_regs[i].mask << 16) | (margin << MARGIN_SHIFT));
++	}
++	mmio_write_32(grf + latch, BITS_WITH_WMASK(1U, 1U, bit));
++	dsbsy();
++	udelay(1);
++	mmio_write_32(grf + latch, BITS_WITH_WMASK(0U, 1U, bit));
++	dsbsy();
++}
++
++static bool dom_margin_is(const struct cppc_domain *d, uint32_t margin)
++{
++	return margin_is(d->grf, MARGIN_CORE_REGS, margin) &&
++	       (d->dsu_grf == 0U ||
++		margin_is(d->dsu_grf, ARRAY_SIZE(margin_regs), margin));
++}
++
++/* The memory read margin for a supply, volt-mem-read-margin; 0 uV: any. */
++static int dom_set_margin(struct cppc_domain *d, uint32_t uv)
++{
++	uint32_t margin = (uv >= 855000U) ? 1U : (uv >= 765000U) ? 2U :
++			  (uv >= 675000U) ? 3U : MARGIN_SLOWEST;
++
++	if (margin == d->margin) {
++		return 0;
++	}
++
++	d->margin = 0U;
++	margin_write(d->grf, MARGIN_CORE_REGS, MARGIN_CORE_LATCH,
++		     MARGIN_CORE_LATCH_BIT, margin);
++	if (d->dsu_grf != 0U) {
++		margin_write(d->dsu_grf, ARRAY_SIZE(margin_regs), MARGIN_DSU_LATCH,
++			     MARGIN_DSU_LATCH_BIT, margin);
++	}
++	if (!dom_margin_is(d, margin)) {
++		return -EIO;
++	}
++
++	d->margin = margin;
++	return 0;
++}
++
+ static int dom_set_voltage(struct cppc_domain *d, uint32_t uv)
+ {
+ 	uint32_t from;
+@@ -400,6 +499,12 @@ static int dom_set_voltage(struct cppc_domain *d, uint32_t uv)
+ 		return -ERANGE;
+ 	}
+ 
++	/* The margin of the lower one of the old and the new voltage first. */
++	ret = dom_set_margin(d, (d->cur_uv != 0U) ? MIN(uv, d->cur_uv) : 0U);
++	if (ret != 0) {
++		return ret;
++	}
++
+ 	if (d->rail == RAIL_RK806) {
+ 		ret = rk3588_board_rk806_set_voltage(d->rk806_id, uv);
+ 		slew = RK806_SLEW_UV_PER_US;
+@@ -421,6 +526,8 @@ static int dom_set_voltage(struct cppc_domain *d, uint32_t uv)
+ 	}
+ 
+ 	d->cur_uv = uv;
++	/* Should it not take: the slower one is good for this voltage too. */
++	(void)dom_set_margin(d, uv);
+ 	return 0;
+ }
+ 
+@@ -442,9 +549,25 @@ static int dom_set_rate(struct cppc_domain *d, uint32_t mhz)
+ 	return 0;
+ }
+ 
++static const struct cppc_opp *dom_pick(const struct cppc_domain *d,
++				       uint32_t desired)
++{
++	uint32_t i;
++
++	/* The lowest OPP at or above the request, so as not to under-deliver. */
++	for (i = 0; i < d->opp_count; i++) {
++		if (d->opps[i].mhz >= desired) {
++			return &d->opps[i];
++		}
++	}
++
++	return &d->opps[d->opp_count - 1];
++}
++
+ /* Move a domain to an OPP, voltage first on the way up, clock first down. */
+ static int dom_apply(struct cppc_domain *d, const struct cppc_opp *opp)
+ {
++	uint32_t was = d->cur_mhz;
+ 	int ret;
+ 
+ 	if (opp->mhz == d->cur_mhz && opp->uv == d->cur_uv) {
+@@ -458,11 +581,12 @@ static int dom_apply(struct cppc_domain *d, const struct cppc_opp *opp)
+ 	if (opp->mhz > d->cur_mhz || d->cur_uv == 0U) {
+ 		/*
+ 		 * Up, or the voltage is not known yet (the first request).
+-		 * A clock that has to come down anyway comes down first, so
+-		 * it never runs on less than its own OPP voltage.
++		 * Then the clock comes all the way down first: it never runs
++		 * on less than its own OPP voltage, and the memory read margin
++		 * does not change at full speed.
+ 		 */
+-		if (opp->mhz < d->cur_mhz) {
+-			ret = dom_set_rate(d, opp->mhz);
++		if (d->cur_uv == 0U && d->cur_mhz > d->opps[0].mhz) {
++			ret = dom_set_rate(d, d->opps[0].mhz);
+ 			if (ret != 0) {
+ 				return ret;
+ 			}
+@@ -472,6 +596,11 @@ static int dom_apply(struct cppc_domain *d, const struct cppc_opp *opp)
+ 		if (ret != 0) {
+ 			/* Never raise the clock without its voltage. */
+ 			d->rail_broken = (ret == -ENODEV || ret == -ERANGE);
++			if (d->rail_broken && was > d->cur_mhz) {
++				/* The voltage was not touched: as before. */
++				(void)dom_set_rate(d, MIN(dom_pick(d, was)->mhz,
++							  opp->mhz));
++			}
+ 			return ret;
+ 		}
+ 
+@@ -492,21 +621,6 @@ static int dom_apply(struct cppc_domain *d, const struct cppc_opp *opp)
+ 	return 0;
+ }
+ 
+-static const struct cppc_opp *dom_pick(const struct cppc_domain *d,
+-				       uint32_t desired)
+-{
+-	uint32_t i;
+-
+-	/* The lowest OPP at or above the request, so as not to under-deliver. */
+-	for (i = 0; i < d->opp_count; i++) {
+-		if (d->opps[i].mhz >= desired) {
+-			return &d->opps[i];
+-		}
+-	}
+-
+-	return &d->opps[d->opp_count - 1];
+-}
+-
+ /* The fastest OPP heat leaves the domain. */
+ static const struct cppc_opp *dom_cap(const struct cppc_domain *d)
+ {
+@@ -912,6 +1026,7 @@ int rk3588_cppc_enable(uint32_t big0, uint32_t big1, uint32_t lit,
+ 			}
+ 			d->cur_uv = 0;
+ 			d->vsel_val = -1;
++			d->margin = dom_margin_is(d, MARGIN_SLOWEST) ? MARGIN_SLOWEST : 0U;
+ 			/* None applied yet: the OS's first request always is. */
+ 			d->desired = UINT32_MAX;
+ 			mmio_write_32(DOM_BLOCK(i) + DOM_DESIRED, dom_nominal(d));
+-- 
+2.53.0
+
