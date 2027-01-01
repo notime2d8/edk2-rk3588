@@ -75,6 +75,9 @@
   gRockchipTokenSpaceGuid.PcdI2cSlaveBusesRuntimeSupport|{ 0x0 }|VOID*|0x02000003
   gRockchipTokenSpaceGuid.PcdI2cClockFrequency|0|UINT32|0x02000004
   gRockchipTokenSpaceGuid.PcdI2cBaudRate|0|UINT32|0x02000005
+  # A hardware spinlock register that ACPI code takes too, for the bus with
+  # runtime support (one such bus). 0: none.
+  gRockchipTokenSpaceGuid.PcdI2cRuntimeHwLockAddress|0|UINT32|0x02000006
   gRockchipTokenSpaceGuid.PcdI2cDemoAddresses|{ 0x0 }|VOID*|0x02000007
   gRockchipTokenSpaceGuid.PcdI2cDemoBuses|{ 0x0 }|VOID*|0x02000008
   gRockchipTokenSpaceGuid.PcdRk860xRegulatorAddresses|{ 0x0 }|VOID*|0x02000009
@@ -105,6 +108,11 @@
   gRockchipTokenSpaceGuid.CruBaseAddr|0|UINT64|0x21200008
 
   gRockchipTokenSpaceGuid.PcdNvStoragePreferSpiFlash|FALSE|BOOLEAN|0x21200009
+
+  # DRAM that carries the variables an OS changed on an SD card over a restart
+  # (RkFvbDxe/FvbRecord.h).  0: not used.
+  gRockchipTokenSpaceGuid.PcdRkFvbRuntimeStoreBase|0|UINT64|0x2120000C
+  gRockchipTokenSpaceGuid.PcdRkFvbRuntimeStoreSize|0|UINT32|0x2120000D
 
   #
   # "Armbian (U-Boot)" (ArmbianOnce): TRUE on a board whose SPL and firmware
@@ -165,5 +173,7 @@
   gRockchipTokenSpaceGuid.PcdDefaultBootOs|0|UINT8|0x05000013
   gRockchipTokenSpaceGuid.PcdOsPickerTimeout|3|UINT8|0x05000015
   # The variable NvStoreFlush (RK3588Dxe formset GUID): 0 stops RkFvbDxe
-  # from arming TF-A's reset-time save of the variable store (RkFvbRt.c).
+  # from keeping what an OS changes (RkFvbRt.c).
   gRockchipTokenSpaceGuid.PcdNvStoreFlush|1|UINT8|0x05000016
+  # How often RkFvbDxe has written the variable store to the disk this boot.
+  gRockchipTokenSpaceGuid.PcdNvStoreSaves|0|UINT32|0x05000017

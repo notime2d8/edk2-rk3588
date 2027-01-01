@@ -242,6 +242,10 @@
   #
   gRockchipTokenSpaceGuid.PcdDwcSdhciBaseAddress|0xfe2e0000
 
+  # Between TF-A's shared memory and U-Boot's ATAGs (Rk3588Mem.c)
+  gRockchipTokenSpaceGuid.PcdRkFvbRuntimeStoreBase|0x00180000
+  gRockchipTokenSpaceGuid.PcdRkFvbRuntimeStoreSize|0x40000
+
   #
   # USB2 EHCI + OHCI companion controllers
   #
@@ -287,10 +291,36 @@
   gRK3588TokenSpaceGuid.PcdAcpiVdecDefault|0
 
   #
+  # Video encoder for an ACPI OS (setup option "Video encoder (experimental)")
+  #
+  gRK3588TokenSpaceGuid.PcdAcpiVencSupported|FALSE
+  gRK3588TokenSpaceGuid.PcdAcpiVencDefault|0
+
+  #
   # CPU frequency scaling for an ACPI OS (setup option "CPU Frequency Scaling")
   #
   gRK3588TokenSpaceGuid.PcdAcpiCpuDvfsSupported|FALSE
   gRK3588TokenSpaceGuid.PcdAcpiCpuDvfsDefault|0
+
+  #
+  # Modern Standby and CPU idle states for an ACPI OS (setup options "Modern
+  # Standby (sleep)" and "CPU Idle States")
+  #
+  gRK3588TokenSpaceGuid.PcdAcpiSleepSupported|FALSE
+  gRK3588TokenSpaceGuid.PcdAcpiS0LowPowerIdleDefault|0
+  gRK3588TokenSpaceGuid.PcdAcpiCpuIdleStatesDefault|0
+
+  #
+  # Expansion header GPIO for applications (setup option "Header GPIO for
+  # Apps")
+  #
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderGpioSupported|FALSE
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderGpioDefault|0
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderI2c1Default|0
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderI2c2Default|0
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderUartDefault|0
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderSpiDefault|0
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderPwmDefault|0
 
   #
   # PCIe/SATA/USB Combo PIPE PHY support flags and default values
@@ -436,9 +466,30 @@
   gRK3588TokenSpaceGuid.PcdAcpiVdec|L"AcpiVdec"|gRK3588DxeFormSetGuid|0x0|gRK3588TokenSpaceGuid.PcdAcpiVdecDefault
 
   #
+  # Video encoder
+  #
+  gRK3588TokenSpaceGuid.PcdAcpiVenc|L"AcpiVenc"|gRK3588DxeFormSetGuid|0x0|gRK3588TokenSpaceGuid.PcdAcpiVencDefault
+
+  #
   # CPU frequency scaling
   #
-  gRK3588TokenSpaceGuid.PcdAcpiCpuDvfs|L"AcpiCpuDvfs"|gRK3588DxeFormSetGuid|0x0|gRK3588TokenSpaceGuid.PcdAcpiCpuDvfsDefault
+  gRK3588TokenSpaceGuid.PcdAcpiCpuDvfs|L"AcpiCpuDvfsOn"|gRK3588DxeFormSetGuid|0x0|gRK3588TokenSpaceGuid.PcdAcpiCpuDvfsDefault
+
+  #
+  # Modern Standby and CPU idle states
+  #
+  gRK3588TokenSpaceGuid.PcdAcpiS0LowPowerIdle|L"AcpiS0Idle"|gRK3588DxeFormSetGuid|0x0|gRK3588TokenSpaceGuid.PcdAcpiS0LowPowerIdleDefault
+  gRK3588TokenSpaceGuid.PcdAcpiCpuIdleStates|L"AcpiCpuIdle"|gRK3588DxeFormSetGuid|0x0|gRK3588TokenSpaceGuid.PcdAcpiCpuIdleStatesDefault
+
+  #
+  # Expansion header GPIO for applications
+  #
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderGpio|L"AcpiHeaderGpio"|gRK3588DxeFormSetGuid|0x0|gRK3588TokenSpaceGuid.PcdAcpiHeaderGpioDefault
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderI2c1|L"AcpiHeaderI2c1"|gRK3588DxeFormSetGuid|0x0|gRK3588TokenSpaceGuid.PcdAcpiHeaderI2c1Default
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderI2c2|L"AcpiHeaderI2c2"|gRK3588DxeFormSetGuid|0x0|gRK3588TokenSpaceGuid.PcdAcpiHeaderI2c2Default
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderUart|L"AcpiHeaderUart"|gRK3588DxeFormSetGuid|0x0|gRK3588TokenSpaceGuid.PcdAcpiHeaderUartDefault
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderSpi|L"AcpiHeaderSpi"|gRK3588DxeFormSetGuid|0x0|gRK3588TokenSpaceGuid.PcdAcpiHeaderSpiDefault
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderPwm|L"AcpiHeaderPwm"|gRK3588DxeFormSetGuid|0x0|gRK3588TokenSpaceGuid.PcdAcpiHeaderPwmDefault
 
   #
   # USB/DP PHY
@@ -466,7 +517,7 @@
   gRockchipTokenSpaceGuid.PcdOsPickerTimeout|L"OsPickerTimeout"|gRK3588DxeFormSetGuid|0x0|gRockchipTokenSpaceGuid.PcdOsPickerTimeoutDefault
 
   #
-  # OS variable writes saved to eMMC at reset (RkFvbRt.c, TF-A patch 0010)
+  # Variables an OS changes, kept over a restart (RkFvbRt.c, TF-A patch 0010)
   #
   gRockchipTokenSpaceGuid.PcdNvStoreFlush|L"NvStoreFlush"|gRK3588DxeFormSetGuid|0x0|1
 

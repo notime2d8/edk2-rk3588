@@ -218,7 +218,7 @@
   ArmMmuLib|UefiCpuPkg/Library/ArmMmuLib/ArmMmuBaseLib.inf
   ArmLib|MdePkg/Library/ArmLib/ArmBaseLib.inf
   GptLib|MdeModulePkg/Library/GptLib/GptLib.inf
-  ArmTransferListLib|ArmPkg/Library/ArmTransferListLib/ArmTransferListLib.inf
+  ArmTransferListLib|MdePkg/Library/ArmTransferListLib/ArmTransferListLib.inf
   TimerLib|ArmPkg/Library/ArmArchTimerLib/ArmArchTimerLib.inf
 
   # UART libraries
@@ -412,10 +412,15 @@ FspiLib|Silicon/Rockchip/Library/FspiLib/FspiLib.inf
 ###################################################################################################
 
 [BuildOptions]
-  GCC:*_*_AARCH64_CC_FLAGS  = -Wno-error=unused-function
+  # The map: file names in messages without the build folder.
+  GCC:*_*_AARCH64_CC_FLAGS  = -Wno-error=unused-function -ffile-prefix-map=$(SOURCE_ROOT)/=
 
   # Compile with symbols to support overlays.
   *_*_*_DTC_FLAGS = -@
+
+  # A release image names no file of the PC it was built on: without this
+  # every module keeps the full path of its debug file.
+  GCC:RELEASE_*_*_GENFW_FLAGS = --zero
 
 !if $(DEBUG_REPORT_ENABLE) == TRUE
   # Setup pages that link to the Debug Report page (RK3588Dxe's Platform
@@ -753,6 +758,9 @@ FspiLib|Silicon/Rockchip/Library/FspiLib/FspiLib.inf
   Silicon/Rockchip/Drivers/OhciDxe/OhciDxe.inf {
     <LibraryClasses>
       DebugLib|MdePkg/Library/BaseDebugLibSerialPort/BaseDebugLibSerialPort.inf
+    <PcdsFixedAtBuild>
+      # 32-bit DMA limit
+      gEmbeddedTokenSpaceGuid.PcdDmaDeviceLimit|0xffffffff
   }
 
   # USB controllers installer
@@ -791,7 +799,11 @@ FspiLib|Silicon/Rockchip/Library/FspiLib/FspiLib.inf
   # SD Support
   #
 !if $(RK_SD_ENABLE) == TRUE
-  Silicon/Synopsys/DesignWare/Drivers/DwMmcHcDxe/DwMmcHcDxe.inf
+  Silicon/Synopsys/DesignWare/Drivers/DwMmcHcDxe/DwMmcHcDxe.inf {
+    <PcdsFixedAtBuild>
+      # 32-bit DMA limit
+      gEmbeddedTokenSpaceGuid.PcdDmaDeviceLimit|0xffffffff
+  }
   Silicon/Rockchip/Drivers/RkSdmmcDxe/RkSdmmcDxe.inf
 !endif
 

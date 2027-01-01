@@ -38,6 +38,20 @@ typedef struct {
   // board has none.
   //
   VOID           (EFIAPI *SbuSet)(IN BOOLEAN Sbu1, IN BOOLEAN Sbu2);
+
+  //
+  // TRUE when no OS driver will run the port (the FUSB302's bus stays with
+  // the firmware): an empty port goes to the OS with VBUS on, so that a
+  // device plugged in later gets power.
+  //
+  BOOLEAN        VbusForOs;
+
+  //
+  // TRUE when a monitor is on another connector (HDMI's hot-plug pin).
+  // Without one the boot waits a few seconds for a USB-C monitor that is
+  // still starting, so that the first picture is on it.  NULL: never waits.
+  //
+  BOOLEAN        (EFIAPI *OtherDisplay)(VOID);
 } USBC_PORT;
 
 /**

@@ -54,15 +54,15 @@ typedef enum {
   GPIO_PIN_PULL_UP   = 0x3
 } GPIO_PIN_PULL;
 
+// The register's own values: the drv_level_N of Linux' RK3588 board files.
 typedef enum {
   GPIO_PIN_DRIVE_DEFAULT = 0xFF,
-  GPIO_PIN_DRIVE_DISABLE = 0x0,
-  GPIO_PIN_DRIVE_0       = 0x1,
-  GPIO_PIN_DRIVE_1       = 0x3,
-  GPIO_PIN_DRIVE_2       = 0x7,
-  GPIO_PIN_DRIVE_3       = 0xF,
-  GPIO_PIN_DRIVE_4       = 0x1F,
-  GPIO_PIN_DRIVE_5       = 0x3F
+  GPIO_PIN_DRIVE_0       = 0,
+  GPIO_PIN_DRIVE_1       = 1,
+  GPIO_PIN_DRIVE_2       = 2,
+  GPIO_PIN_DRIVE_3       = 3,
+  GPIO_PIN_DRIVE_4       = 4,
+  GPIO_PIN_DRIVE_5       = 5
 } GPIO_PIN_DRIVE;
 
 typedef enum {

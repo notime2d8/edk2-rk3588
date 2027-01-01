@@ -102,6 +102,16 @@
   gRK3588TokenSpaceGuid.PcdHdmiAudioPreset|FALSE|BOOLEAN|0x00010809
   gRK3588TokenSpaceGuid.PcdHdmiAudioWordLength|16|UINT8|0x0001080A
 
+  #
+  # Sound for the monitor outputs whatever is plugged in at power-on
+  # (RK3588Dxe.c RK3588SetupDisplayAudio): the clocks of spdif_tx2, which
+  # feeds the DP0 controller, and with PcdHdmiAudioPreset those of i2s5_8ch
+  # (HDMI0).  For an OS whose display driver programs the controllers after
+  # its own mode sets and reports what is connected (maliwddm); the
+  # \_SB.SPD2 device (SpdifDp0.asl) is published with it.
+  #
+  gRK3588TokenSpaceGuid.PcdDp0AudioSupported|FALSE|BOOLEAN|0x0001080B
+
   gRK3588TokenSpaceGuid.PcdGpuPowerOnAtBoot|FALSE|BOOLEAN|0x00010901
 
   # HDMI receiver for an ACPI OS: the board library sets its pins,
@@ -127,6 +137,13 @@
   gRK3588TokenSpaceGuid.PcdAcpiVdecSupported|FALSE|BOOLEAN|0x0001090A
   gRK3588TokenSpaceGuid.PcdAcpiVdecDefault|0|UINT8|0x0001090B
 
+  # One video encoder core (rkvenc0, VEPU580) for an ACPI OS (RK3588Dxe
+  # Venc.c, AcpiTables/Venc.asl), the same way: PcdAcpiVencSupported gives
+  # the board "Video encoder (experimental)" (PcdAcpiVenc, default
+  # PcdAcpiVencDefault); the SSDT has OEM table ID "RKVENC".
+  gRK3588TokenSpaceGuid.PcdAcpiVencSupported|FALSE|BOOLEAN|0x00010930
+  gRK3588TokenSpaceGuid.PcdAcpiVencDefault|0|UINT8|0x00010931
+
   # CPU frequency scaling for an ACPI OS (AcpiTables/Cppc.asl, Pcct.aslc,
   # Include/RK3588Cppc.h): a board that sets PcdAcpiCpuDvfsSupported gets
   # "CPU Frequency Scaling" (PcdAcpiCpuDvfs, default PcdAcpiCpuDvfsDefault).
@@ -143,6 +160,70 @@
   # TRUE adds diagnostic thermal zones (BL31's CPPC counters, the mailbox) to
   # the RKCPPC SSDT. For bring-up only.
   gRK3588TokenSpaceGuid.PcdAcpiCpuDvfsDiag|FALSE|BOOLEAN|0x0001090C
+
+  # GPU and NPU speed set by a program in an ACPI OS (Include/RK3588Perf.h,
+  # AcpiTables/Perf.asl): the RK806 regulator of vdd_gpu_s0 in BL31's rk806.h
+  # numbering (MASTER_BUCK1 = 0x000), 0xFFFFFFFF for a board without the
+  # feature; the one of vdd_gpu_mem_s0 where that is a rail of its own,
+  # 0xFFFFFFFF where it is not; and the voltage the board library sets both
+  # to, below which they never go. AcpiPlatformDxe tells BL31
+  # (RK_SIP_PERF_ENABLE) and installs the SSDT with OEM table ID "RKPERF".
+  gRK3588TokenSpaceGuid.PcdOsGpuRk806Id|0xFFFFFFFF|UINT32|0x0001091E
+  gRK3588TokenSpaceGuid.PcdOsGpuMemRk806Id|0xFFFFFFFF|UINT32|0x0001091F
+  gRK3588TokenSpaceGuid.PcdOsGpuMicroVolts|750000|UINT32|0x00010920
+
+  # The power key on the RK806 as the OS's power button (AcpiTables/PowerKey.asl,
+  # OEM table ID "RKPWRKEY"), for a board with a button on PWRON and the RK806's
+  # interrupt on GPIO0_A7.
+  gRK3588TokenSpaceGuid.PcdAcpiPowerKeySupported|FALSE|BOOLEAN|0x00010942
+
+  # Modern Standby for an ACPI OS: a board that sets PcdAcpiSleepSupported
+  # gets "Modern Standby (sleep)" (PcdAcpiS0LowPowerIdle: the FADT's
+  # LOW_POWER_S0_IDLE_CAPABLE) and "CPU Idle States" (PcdAcpiCpuIdleStates:
+  # 0 WFI, 1 core power-down with the CSRT always-on timer), both 0 unless
+  # changed. AcpiTables/CpuIdle.asl has the details.
+  gRK3588TokenSpaceGuid.PcdAcpiSleepSupported|FALSE|BOOLEAN|0x0001090D
+  gRK3588TokenSpaceGuid.PcdAcpiS0LowPowerIdleDefault|0|UINT8|0x0001090E
+  gRK3588TokenSpaceGuid.PcdAcpiCpuIdleStatesDefault|0|UINT8|0x0001090F
+
+  # The expansion header's GPIO pins for applications of an ACPI OS
+  # (Windows.Devices.Gpio through the inbox rhproxy.sys): a board that sets
+  # PcdAcpiHeaderGpioSupported and has an SSDT with OEM table ID "RKRHPX"
+  # gets "Header GPIO for Apps" (PcdAcpiHeaderGpio, default
+  # PcdAcpiHeaderGpioDefault). On, AcpiPlatformDxe installs that SSDT and
+  # RK3588Dxe (HeaderGpio.c) gives the pins in PcdHeaderGpioPins their GPIO
+  # function; each byte is (GPIO bank << 5) | pin. PcdHeaderGpioFanPin is
+  # the header pin that is also the fan's PWM output, same encoding, 0xFF
+  # for none: it is a GPIO only with "Fan Mode" Off.
+  # PcdHeaderI2cPairs: SDA and SCL of the header's first and second I2C bus,
+  # same encoding; they are in PcdHeaderGpioPins too. PcdAcpiHeaderI2c1 and 2
+  # (setup) say whether a pair is a bus (function 9) or two GPIOs; the
+  # Defaults count until setup or the first start has saved a value.
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderGpioSupported|FALSE|BOOLEAN|0x00010910
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderGpioDefault|0|UINT8|0x00010911
+  gRK3588TokenSpaceGuid.PcdHeaderGpioPins|{ 0xFF }|VOID*|0x00010912
+  gRK3588TokenSpaceGuid.PcdHeaderGpioFanPin|0xFF|UINT8|0x00010913
+  gRK3588TokenSpaceGuid.PcdHeaderI2cPairs|{ 0xFF, 0xFF, 0xFF, 0xFF }|VOID*|0x00010914
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderI2c1Default|0|UINT8|0x00010915
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderI2c2Default|0|UINT8|0x00010916
+  # PcdHeaderUartPins: TX and RX of UART PcdHeaderUart (0 or 7) on the header, same encoding, 0xFF
+  # for none; also in PcdHeaderGpioPins. PcdAcpiHeaderUart (setup) says
+  # whether they are the serial port (function 10) or two GPIOs.
+  gRK3588TokenSpaceGuid.PcdHeaderUartPins|{ 0xFF, 0xFF }|VOID*|0x00010917
+  gRK3588TokenSpaceGuid.PcdHeaderUart|0|UINT8|0x00010940
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderUartDefault|0|UINT8|0x00010918
+  # PcdHeaderSpiPins: SCLK, MISO, MOSI and CS of SPI PcdHeaderSpi (0 or 1), same
+  # encoding, 0xFF for none; also in PcdHeaderGpioPins. PcdAcpiHeaderSpi
+  # (setup) says whether they are the bus.
+  gRK3588TokenSpaceGuid.PcdHeaderSpiPins|{ 0xFF, 0xFF, 0xFF, 0xFF }|VOID*|0x00010919
+  gRK3588TokenSpaceGuid.PcdHeaderSpi|1|UINT8|0x00010941
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderSpiDefault|0|UINT8|0x0001091A
+  # PcdHeaderPwmPins: the header pins with a PWM channel of their own, same
+  # encoding, 0xFF for none; also in PcdHeaderGpioPins, which they stay until
+  # the OS starts a PWM. PcdAcpiHeaderPwm (setup) says whether the OS gets
+  # the channels.
+  gRK3588TokenSpaceGuid.PcdHeaderPwmPins|{ 0xFF }|VOID*|0x0001091B
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderPwmDefault|0|UINT8|0x0001091C
 
   # Audio amplifier enables the board library drives high at boot, for an
   # OS whose audio driver does not drive them. Bits are board-defined;
@@ -228,8 +309,19 @@
 
   gRK3588TokenSpaceGuid.PcdAcpiNpu|0|UINT8|0x00000901
   gRK3588TokenSpaceGuid.PcdAcpiVdec|0|UINT8|0x00000902
+  gRK3588TokenSpaceGuid.PcdAcpiVenc|0|UINT8|0x00000930
 
   gRK3588TokenSpaceGuid.PcdAcpiCpuDvfs|0|UINT8|0x00000903
+
+  gRK3588TokenSpaceGuid.PcdAcpiS0LowPowerIdle|0|UINT8|0x00000904
+  gRK3588TokenSpaceGuid.PcdAcpiCpuIdleStates|0|UINT8|0x00000905
+
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderGpio|0|UINT8|0x00000906
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderI2c1|0|UINT8|0x00000907
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderI2c2|0|UINT8|0x00000908
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderUart|0|UINT8|0x00000909
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderSpi|0|UINT8|0x0000090A
+  gRK3588TokenSpaceGuid.PcdAcpiHeaderPwm|0|UINT8|0x0000090B
 
   gRK3588TokenSpaceGuid.PcdUsbDpPhy0Usb3State|0|UINT32|0x00000501
   gRK3588TokenSpaceGuid.PcdUsbDpPhy1Usb3State|0|UINT32|0x00000502
