@@ -36,6 +36,7 @@
   ArmSmcLib
   BaseLib
   BaseMemoryLib
+  CacheMaintenanceLib
   DebugLib
   DevicePathLib
   DxeServicesTableLib
@@ -79,6 +80,8 @@
   gRockchipTokenSpaceGuid.PcdFitImageFlashAddress
   gRockchipTokenSpaceGuid.PcdNvStoragePreferSpiFlash
   gRockchipTokenSpaceGuid.PcdDwcSdhciBaseAddress
+  gRockchipTokenSpaceGuid.PcdRkFvbRuntimeStoreBase
+  gRockchipTokenSpaceGuid.PcdRkFvbRuntimeStoreSize
   gRockchipTokenSpaceGuid.PcdRkSdmmcBaseAddress
 
 [Pcd]
@@ -86,6 +89,7 @@
   gEfiMdeModulePkgTokenSpaceGuid.PcdFlashNvStorageFtwWorkingBase64
   gEfiMdeModulePkgTokenSpaceGuid.PcdFlashNvStorageFtwSpareBase64
   gRockchipTokenSpaceGuid.PcdNvStoreFlush
+  gRockchipTokenSpaceGuid.PcdNvStoreSaves
 
 [Depex]
   gEfiResetNotificationProtocolGuid

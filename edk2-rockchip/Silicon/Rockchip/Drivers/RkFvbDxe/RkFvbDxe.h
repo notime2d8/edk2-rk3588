@@ -129,8 +129,25 @@ FvbEraseBlocks (
   );
 
 //
-// RkFvbRt.c: OS variable writes on an eMMC store, saved by TF-A at reset.
+// RkFvbRt.c: OS variable writes, saved by TF-A at reset (eMMC) or kept in DRAM
+// for the next start (SD).
 //
+VOID
+RkFvbRtTakeRecord (
+  IN FVB_DEVICE  *FlashInstance,
+  IN BOOLEAN     BootedFromSd
+  );
+
+VOID
+RkFvbRtSaved (
+  IN FVB_DEVICE  *FlashInstance
+  );
+
+VOID
+RkFvbRtChanged (
+  IN FVB_DEVICE  *FlashInstance
+  );
+
 VOID
 RkFvbRtTakeMarker (
   IN FVB_DEVICE  *FlashInstance

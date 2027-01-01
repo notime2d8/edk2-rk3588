@@ -778,6 +778,10 @@ Vop2GlobalInitial (
   MmioWrite32 (0xfd8d8150, 0xffff0000);
   MicroSecondDelay (10);
 
+  /* bus priority 3 for both of the vop's ports, as U-Boot sets it; lost when the pd goes off */
+  MmioWrite32 (0xfdf82008, 0x303);
+  MmioWrite32 (0xfdf82208, 0x303);
+
   if ((DisplayState->VpsConfigModeID < 0) || (DisplayState->VpsConfigModeID >= mVpsConfigsSize)) {
     INT32  MainVpIndex = -1;
     INT32  ActiveVpNum = 0;
@@ -3321,13 +3325,13 @@ Vop2SetPlane (
       CrtcState->CrtcW,
       CrtcState->MaxOutput.Width
       ));
-    return -EFI_INVALID_PARAMETER;
+    return EFI_INVALID_PARAMETER;
   }
 
   WinData = Vop2FindWinByPhysID (Vop2, PrimaryPlaneID);
   if (!WinData) {
     DEBUG ((DEBUG_ERROR, "invalid win id %d\n", PrimaryPlaneID));
-    return -EFI_INVALID_PARAMETER;
+    return EFI_INVALID_PARAMETER;
   }
 
   if (WinData->Type == CLUSTER_LAYER) {

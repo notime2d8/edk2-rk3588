@@ -1,6 +1,6 @@
 /** @file
  *
- *  Variable writes an OS makes after ExitBootServices, on an eMMC store.
+ *  Variable writes an OS makes after ExitBootServices, on eMMC and SD.
  *
  *  On SD/eMMC the variable store is a DRAM copy of the FIT's nvdata image
  *  and this driver writes it back to the medium during boot only.  After
@@ -9,7 +9,10 @@
  *  OS's.  Windows also resets through PSCI, never through ResetSystem(), so
  *  no firmware code runs between its last disk access and the reset.
  *
- *  TF-A does run there.  At ExitBootServices this file arms TF-A's flush
+ *  From an SD card the changes are kept in DRAM for the next start
+ *  (FvbRecord.h).  On eMMC they also survive a power-off:
+ *
+ *  TF-A does run at the reset.  At ExitBootServices this file arms TF-A's flush
  *  (arm-trusted-firmware-patches/0010): TF-A snapshots the variable area,
  *  and at PSCI SYSTEM_RESET or SYSTEM_OFF writes the sectors the OS changed
  *  to the eMMC with its own polled driver, in place and highest first.  It
@@ -35,6 +38,7 @@
 #include <Library/ArmSmcLib.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
+#include <Library/CacheMaintenanceLib.h>
 #include <Library/DebugLib.h>
 #include <Library/PcdLib.h>
 #include <Library/TimerLib.h>
@@ -45,6 +49,7 @@
 #include <Protocol/VariableWrite.h>
 
 #include "RkFvbDxe.h"
+#include "FvbRecord.h"
 
 //
 // TF-A SiP calls (SMC64), arm-trusted-firmware-patches/0010.
@@ -87,6 +92,9 @@ STATIC UINT64             mRtTimeFloor;
 STATIC EFI_SET_TIME       mRtOrigSetTime;
 STATIC EFI_EVENT          mRtExitBootServicesEvent;
 STATIC VOID               *mRtVariableWriteRegistration;
+STATIC UINTN              mRtRecord;        // FVB_RECORD_HEADER, 0: not in use
+STATIC BOOLEAN            mRtRecordActive;  // the card belongs to the OS
+STATIC UINT32             mRtDiskCrc;       // CRC32 of the store on the medium
 
 STATIC
 UINT32
@@ -121,6 +129,120 @@ RtStepText (
     case 0x06: return "eMMC write or verify failed";
     default:   return "unknown";
   }
+}
+
+STATIC
+UINT32
+RtRecordCrc (
+  IN VOID   *Data,
+  IN UINTN  Size
+  )
+{
+  return CalculateCrc32 (Data, Size);
+}
+
+STATIC
+VOID
+RtRecordDrop (
+  VOID
+  )
+{
+  FVB_RECORD_HEADER  *Header;
+
+  Header            = (FVB_RECORD_HEADER *)mRtRecord;
+  Header->Signature = 0;
+  WriteBackDataCacheRange (Header, sizeof (*Header));
+}
+
+/**
+  The driver's start, before anything changes the buffer the SPL loaded: take
+  what the OS changed before the restart (FvbRecord.h).  The save at the end of
+  DXE writes it to the card.
+**/
+VOID
+RkFvbRtTakeRecord (
+  IN FVB_DEVICE  *FlashInstance,
+  IN BOOLEAN     BootedFromSd
+  )
+{
+  UINT8        *Data;
+  CONST CHAR8  *Reason;
+
+  mRtDiskCrc = CalculateCrc32 ((VOID *)FlashInstance->RegionBaseAddress, FlashInstance->FvbSize);
+  if (  !BootedFromSd
+     || (FixedPcdGet64 (PcdRkFvbRuntimeStoreBase) == 0)
+     || (FixedPcdGet32 (PcdRkFvbRuntimeStoreSize) < FVB_RECORD_DATA_OFFSET + FlashInstance->FvbSize))
+  {
+    return;
+  }
+
+  mRtRecord = (UINTN)FixedPcdGet64 (PcdRkFvbRuntimeStoreBase);
+  Data      = (UINT8 *)mRtRecord + FVB_RECORD_DATA_OFFSET;
+  Reason    = FvbRecordCheck (
+                (FVB_RECORD_HEADER *)mRtRecord,
+                (UINT32)FlashInstance->FvbSize,
+                mRtDiskCrc,
+                Data,
+                RtRecordCrc
+                );
+  DEBUG ((DEBUG_INFO, "RkFvbRt: changes by the OS before the restart: %a\n", (Reason == NULL) ? "taken" : Reason));
+  if (Reason != NULL) {
+    RtRecordDrop ();
+    return;
+  }
+
+  //
+  // The record stays until the card has it (RkFvbRtSaved).
+  //
+  CopyMem ((VOID *)FlashInstance->RegionBaseAddress, Data, FlashInstance->FvbSize);
+  FlashInstance->DiskDataInvalidated = TRUE;
+}
+
+/**
+  The medium has the store as it is in memory.
+**/
+VOID
+RkFvbRtSaved (
+  IN FVB_DEVICE  *FlashInstance
+  )
+{
+  mRtDiskCrc = CalculateCrc32 ((VOID *)FlashInstance->RegionBaseAddress, FlashInstance->FvbSize);
+  if (mRtRecord != 0) {
+    RtRecordDrop ();
+  }
+}
+
+/**
+  The store in memory was changed.  Runtime: no boot services, no DEBUG().
+  The header goes first and comes back last, so a restart in the middle leaves
+  no record rather than a mix.
+**/
+VOID
+RkFvbRtChanged (
+  IN FVB_DEVICE  *FlashInstance
+  )
+{
+  FVB_RECORD_HEADER  Header;
+  UINT8              *Data;
+
+  if (!mRtRecordActive) {
+    return;
+  }
+
+  RtRecordDrop ();
+  Data = (UINT8 *)mRtRecord + FVB_RECORD_DATA_OFFSET;
+  CopyMem (Data, (VOID *)FlashInstance->RegionBaseAddress, FlashInstance->FvbSize);
+  WriteBackDataCacheRange (Data, FlashInstance->FvbSize);
+
+  FvbRecordSeal (
+    &Header,
+    (UINT32)FlashInstance->FvbSize,
+    mRtDiskCrc,
+    CalculateCrc32 (Data, FlashInstance->FvbSize),
+    RtRecordCrc
+    );
+  CopyMem ((VOID *)mRtRecord, &Header, sizeof (Header));
+  WriteBackDataCacheRange ((VOID *)mRtRecord, sizeof (Header));
 }
 
 /**
@@ -283,7 +405,8 @@ RtSetTime (
 }
 
 /**
-  ExitBootServices: arm TF-A's flush.
+  ExitBootServices: from here on keep the OS's changes; on eMMC arm TF-A's
+  flush.
 **/
 STATIC
 VOID
@@ -297,16 +420,25 @@ RtExitBootServices (
   UINTN         Epoch;
   UINTN         Size;
 
-  if (mRtArmed || (mRtDev == NULL) || (mRtDev->DiskDevice == NULL) || !mRtBootDiskIsEmmc) {
+  if (mRtArmed || (mRtDev == NULL) || (mRtDev->DiskDevice == NULL)) {
     return;
   }
 
   //
   // Setup's "Save OS variable changes at reset" (variable NvStoreFlush):
-  // off leaves TF-A unarmed, which is how a firmware without it behaves.
+  // off is how a firmware without it behaves.
   //
   if (PcdGet8 (PcdNvStoreFlush) == 0) {
     DEBUG ((DEBUG_INFO, "RkFvbRt: saving OS variable writes at reset is off in setup\n"));
+    return;
+  }
+
+  if (!mRtBootDiskIsEmmc) {
+    mRtRecordActive = (BOOLEAN)(mRtRecord != 0);
+    if (mRtDev->DiskDataInvalidated) {
+      RkFvbRtChanged (mRtDev);      // the last save failed
+    }
+
     return;
   }
 
@@ -378,5 +510,9 @@ RkFvbRtVirtualAddressChange (
 {
   if (mRtOrigSetTime != NULL) {
     EfiConvertPointer (0x0, (VOID **)&mRtOrigSetTime);
+  }
+
+  if (mRtRecord != 0) {
+    EfiConvertPointer (0x0, (VOID **)&mRtRecord);
   }
 }

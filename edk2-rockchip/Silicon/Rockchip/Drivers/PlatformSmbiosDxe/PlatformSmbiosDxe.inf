@@ -58,6 +58,7 @@
   gEfiSmbiosProtocolGuid AND gRockchipPlatformConfigAppliedProtocolGuid
 
 [Pcd]
+  gArmPlatformTokenSpaceGuid.PcdCoreCount
   gArmTokenSpaceGuid.PcdFdBaseAddress
   gArmTokenSpaceGuid.PcdFdSize
   gArmTokenSpaceGuid.PcdSystemMemoryBase

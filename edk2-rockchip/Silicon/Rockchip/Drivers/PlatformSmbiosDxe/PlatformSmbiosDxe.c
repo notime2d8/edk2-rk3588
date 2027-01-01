@@ -1192,7 +1192,7 @@ PlatformSmbiosDriverEntryPoint (
 
   CacheInfoUpdateSmbiosType7 (); // Add Type 7 first to get Cache handle for use in Type 4
 
-  ProcessorInfoUpdateSmbiosType4 (4);   // One example for creating and updating
+  ProcessorInfoUpdateSmbiosType4 (FixedPcdGet32 (PcdCoreCount));
 
   SysSlotInfoUpdateSmbiosType9 ();
 
