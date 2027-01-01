@@ -1,0 +1,35 @@
+#/** @file
+#
+#  Indiedroid Nova USB-C port: FUSB302 on I2C1, VBUS GPIO2_C3, SBU bias
+#  GPIO4_A0/A1.
+#
+#  Copyright (c) 2026, Ga Hing Woo <gahing@gahingwoo.com>
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+#
+#**/
+
+[Defines]
+  INF_VERSION                    = 0x00010019
+  BASE_NAME                      = IndiedroidNovaUsbcPortLib
+  FILE_GUID                      = 7d1c5e38-0b92-4a64-b7f3-2e6a91c84d05
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = UsbcPortLib
+
+[Sources]
+  UsbcPortLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  Silicon/Rockchip/RockchipPkg.dec
+  Silicon/Rockchip/RK3588/RK3588.dec
+
+[LibraryClasses]
+  GpioLib
+  IoLib
+  PcdLib
+  RockchipPlatformLib
+
+[FixedPcd]
+  gRockchipTokenSpaceGuid.PcdI2cClockFrequency

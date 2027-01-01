@@ -15,3 +15,10 @@
 
   # Splash screen logo
   INF $(VENDOR_DIRECTORY)/Drivers/LogoDxe/LogoDxe.inf
+
+  # The FUSB302 on I2C6 for the Windows USB-C driver
+  INF $(PLATFORM_DIRECTORY)/Drivers/NovaUsbcRuntimeDxe/NovaUsbcRuntimeDxe.inf
+
+  # The 256 MB of RAM behind the MMIO at 0xF0000000
+  INF Silicon/Rockchip/RK3588/Drivers/HiddenRamDxe/HiddenRamDxe.inf
+
