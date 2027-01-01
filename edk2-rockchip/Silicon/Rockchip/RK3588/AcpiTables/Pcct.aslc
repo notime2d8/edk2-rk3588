@@ -56,7 +56,7 @@ STATIC RK3588_PCCT  Pcct = {
     },
     0,                                  // Doorbell Preserve
     1,                                  // Doorbell Write
-    1000,                               // Nominal Latency (us)
+    2000,                               // Nominal Latency (us); the OS waits about six of them
     0,                                  // Maximum Periodic Access Rate: no limit
     0                                   // Minimum Request Turnaround Time
   }
