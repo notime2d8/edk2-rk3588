@@ -1,4 +1,18 @@
 # EDK2 UEFI firmware for Rockchip RK3588 platforms
+
+> **Fork for Windows 11 on the Indiedroid Nova and the ODROID-M2** (the latter
+> not started on a board yet). It adds CPU, GPU and NPU
+> speed for Windows, USB-C with DisplayPort, Bluetooth, Wi-Fi, the fan, the
+> 40-pin header, the power button and power-off to
+> [gahingwoo/edk2-rk3588](https://github.com/gahingwoo/edk2-rk3588). To install
+> Windows, use
+> [windows-on-rk35xx](https://github.com/notime2d8/windows-on-rk35xx). To build
+> only this firmware:
+>
+> `./build.sh -d indiedroid-nova -r RELEASE --tfa-flags "E=0" --edk2-flags "-D HEADER_APPS_ON=TRUE -D CPU_SCALING=1"`
+>
+> For the ODROID-M2: `-d odroid-m2`, without `HEADER_APPS_ON`.
+
 This repository contains an UEFI firmware implementation based on EDK2 for various RK3588 boards.
 
 It delivers a PC-like standardized boot experience, supporting multiple operating systems, such as Windows, Linux, BSD and VMware ESXi.
@@ -45,8 +59,10 @@ Note that this list is subject to change at any time as devices gain better supp
 - [Mekotronics R58X](https://www.mekotronics.com/h-pd-75.html)
 - [Mekotronics R58 Mini](https://www.mekotronics.com/h-pd-76.html)
 - [Mixtile Blade 3](https://www.mixtile.com/blade-3)
+- [Hardkernel ODROID-M2](https://www.hardkernel.com/shop/odroid-m2/)
 - [FriendlyELEC NanoPi M6](https://wiki.friendlyelec.com/wiki/index.php/NanoPi_M6)
 - [Hinlink H88K](http://www.hinlink.com)
+- [Orange Pi 5 Pro](http://www.orangepi.org/html/hardWare/computerAndMicrocontrollers/details/Orange-Pi-5-Pro.html): Windows 11 works; Linux with the device tree reboots the board
 - [LCKFB TaishanPi 4M](https://wiki.lckfb.com/)
 
 # Supported OSes
@@ -206,6 +222,7 @@ In addition to the default paths above, it is possible to specify custom ones vi
 | `rk3588s-rock-5a`                       | ROCK 5A                       |
 | `rk3588-rock-5-itx`                     | ROCK 5 ITX                    |
 | `rk3588s-orangepi-5`                    | Orange Pi 5                   |
+| `rk3588s-orangepi-5-pro`                | Orange Pi 5 Pro               |
 | `rk3588-orangepi-5-plus`                | Orange Pi 5 Plus              |
 | `rk3588s-9tripod-linux`                 | Indiedroid Nova               |
 | `rk3588s-fydetab-duo`                   | Fydetab Duo                   |
