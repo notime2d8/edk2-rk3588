@@ -1,0 +1,40 @@
+--- a/UefiCpuPkg/Library/CpuExceptionHandlerLib/AArch64/CpuExceptionHandlerLib.c
++++ b/UefiCpuPkg/Library/CpuExceptionHandlerLib/AArch64/CpuExceptionHandlerLib.c
+@@ -293,6 +293,7 @@
+ {
+   CHAR8   Buffer[MAX_PRINT_CHARS];
+   CHAR16  UnicodeBuffer[MAX_PRINT_CHARS];
++  CHAR16  UnicodeRegisters[MAX_PRINT_CHARS];
+   UINTN   CharCount;
+   INT32   Offset;
+ 
+@@ -311,6 +312,21 @@
+   // gets reused.
+   UnicodeSPrintAsciiFormat (UnicodeBuffer, MAX_PRINT_CHARS, Buffer);
+ 
++  // What identifies the fault, also in a RELEASE build, where the DEBUG()
++  // lines below print nothing. The screen gets it below the line above.
++  CharCount = AsciiSPrint (
++                Buffer,
++                sizeof (Buffer),
++                " ESR 0x%08lx  FAR 0x%016lx\n SP 0x%016lx  LR 0x%016lx  EC 0x%02x\n",
++                SystemContext.SystemContextAArch64->ESR,
++                SystemContext.SystemContextAArch64->FAR,
++                SystemContext.SystemContextAArch64->SP,
++                SystemContext.SystemContextAArch64->LR,
++                (UINT32)((SystemContext.SystemContextAArch64->ESR & 0xFC000000) >> 26)
++                );
++  SerialPortWrite ((UINT8 *)Buffer, CharCount);
++  UnicodeSPrintAsciiFormat (UnicodeRegisters, MAX_PRINT_CHARS, Buffer);
++
+   DEBUG_CODE_BEGIN ();
+   CHAR8   *Pdb, *PrevPdb;
+   UINTN   ImageBase;
+@@ -434,6 +450,7 @@
+   // this after the serial logging as ConOut's logging is more complex and we
+   // aren't guaranteed to succeed.
+   LogToConsole (UnicodeBuffer);
++  LogToConsole (UnicodeRegisters);
+ 
+   ASSERT (FALSE);
+   CpuDeadLoop ();

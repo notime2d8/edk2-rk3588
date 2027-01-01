@@ -413,8 +413,8 @@ index 3f2efa5..d9233eb 100644
                                         #language fr-FR  "<Enter>=Choisir l'Entrée"
 @@ -55,3 +56,49 @@
                                         #language fr-FR  "Enregistrer les modifications et quitter?"
- #string ARE_YOU_SURE                   #language en-US  "Press 'Y' to save and exit, 'N' to discard and exit, 'ESC' to cancel."
-                                        #language fr-FR  "Pressez 'Y' pour sauvegarder et quitter, 'N' de se défaire et de sortie"
+ #string ARE_YOU_SURE                   #language en-US  "Press 'Y(y)' to save and exit, 'N(n)' to discard and exit, 'ESC' to cancel."
+                                        #language fr-FR  "Pressez 'Y(y)' pour sauvegarder et quitter, 'N(n)' de se défaire et de sortie"
 +
 +//
 +// The same with a touch screen that types keys (a device that is both a

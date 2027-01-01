@@ -1,0 +1,98 @@
+diff --git a/MdeModulePkg/Bus/Usb/UsbBusDxe/UsbDesc.c b/MdeModulePkg/Bus/Usb/UsbBusDxe/UsbDesc.c
+index 79efa46f..c13b2683 100644
+--- a/MdeModulePkg/Bus/Usb/UsbBusDxe/UsbDesc.c
++++ b/MdeModulePkg/Bus/Usb/UsbBusDxe/UsbDesc.c
+@@ -9,8 +9,6 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ 
+ #include "UsbBus.h"
+ 
+-#define INTERFACE_NOT_SET  0xFF
+-
+ /**
+   Free the interface setting descriptor.
+ 
+@@ -400,6 +398,47 @@ UsbIsSSDevice (
+   return IsSsDevice;
+ }
+ 
++/**
++  Find the lowest interface number of a configuration.
++
++  @param  DescBuf               The raw descriptors after the configuration descriptor.
++  @param  Len                   The length of the raw descriptors.
++
++  @return The lowest interface number, or 0 if there is no interface.
++
++**/
++STATIC
++UINT8
++UsbGetFirstInterfaceNumber (
++  IN UINT8  *DescBuf,
++  IN UINTN  Len
++  )
++{
++  EFI_USB_INTERFACE_DESCRIPTOR  *IfDesc;
++  UINTN                         First;
++
++  First = MAX_UINTN;
++
++  while (Len >= sizeof (USB_DESC_HEAD)) {
++    IfDesc = (EFI_USB_INTERFACE_DESCRIPTOR *)DescBuf;
++
++    if ((IfDesc->Length < sizeof (USB_DESC_HEAD)) || (IfDesc->Length > Len)) {
++      break;
++    }
++
++    if ((IfDesc->DescriptorType == USB_DESC_TYPE_INTERFACE) &&
++        (IfDesc->Length >= sizeof (EFI_USB_INTERFACE_DESCRIPTOR)))
++    {
++      First = MIN (First, IfDesc->InterfaceNumber);
++    }
++
++    DescBuf += IfDesc->Length;
++    Len     -= IfDesc->Length;
++  }
++
++  return (First == MAX_UINTN) ? 0 : (UINT8)First;
++}
++
+ /**
+   Parse the configuration descriptor and its interfaces.
+ 
+@@ -469,7 +508,12 @@ UsbParseConfigDesc (
+   DescBuf += Consumed;
+   Len     -= Consumed;
+ 
+-  FirstIntfNum = INTERFACE_NOT_SET;
++  //
++  // The interface numbers should start from 0, but some devices start higher,
++  // for example Dell WWAN DW2811e. The descriptors can be in any order, so
++  // take the lowest number and not the one of the first descriptor.
++  //
++  FirstIntfNum = UsbGetFirstInterfaceNumber (DescBuf, Len);
+ 
+   //
+   // Make allowances for devices that return extra data at the
+@@ -478,19 +522,12 @@ UsbParseConfigDesc (
+   while (Len >= sizeof (EFI_USB_INTERFACE_DESCRIPTOR)) {
+     Setting = UsbParseInterfaceDesc (DescBuf, Len, &Consumed);
+ 
+-    // Usb standard spec expects the interface number to start from 0.
+-    // Some devices might have the first interface number not equal to zero.
+-    // This is a work around for these devices. For example, Dell WWAN DW2811e
+-    if (Setting != NULL) {
+-      if (FirstIntfNum == INTERFACE_NOT_SET) {
+-        FirstIntfNum = Setting->Desc.InterfaceNumber;
+-      }
+-    }
+-
+     if (Setting == NULL) {
+       DEBUG ((DEBUG_ERROR, "UsbParseConfigDesc: warning: failed to get interface setting, stop parsing now.\n"));
+       break;
+-    } else if (Setting->Desc.InterfaceNumber >= (NumIf + FirstIntfNum)) {
++    } else if ((Setting->Desc.InterfaceNumber < FirstIntfNum) ||
++               (Setting->Desc.InterfaceNumber >= (NumIf + FirstIntfNum)))
++    {
+       DEBUG ((DEBUG_ERROR, "UsbParseConfigDesc: malformatted interface descriptor\n"));
+ 
+       UsbFreeInterfaceDesc (Setting);
