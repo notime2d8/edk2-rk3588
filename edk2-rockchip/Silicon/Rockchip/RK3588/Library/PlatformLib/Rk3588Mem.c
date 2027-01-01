@@ -22,7 +22,7 @@ UINT64         mSystemMemoryBase = FixedPcdGet64 (PcdSystemMemoryBase);
 STATIC UINT64  mSystemMemorySize = FixedPcdGet64 (PcdSystemMemorySize);
 
 // The total number of descriptors, including the final "end-of-table" descriptor.
-#define MAX_VIRTUAL_MEMORY_MAP_DESCRIPTORS  16
+#define MAX_VIRTUAL_MEMORY_MAP_DESCRIPTORS  20
 
 STATIC BOOLEAN                    VirtualMemoryInfoInitialized = FALSE;
 STATIC RK3588_MEMORY_REGION_INFO  VirtualMemoryInfo[MAX_VIRTUAL_MEMORY_MAP_DESCRIPTORS];
@@ -94,10 +94,30 @@ ArmPlatformGetVirtualMemoryMap (
 
   VirtualMemoryTable[Index].PhysicalBase = RK3588_CPPC_PCC_BASE + EFI_PAGE_SIZE;
   VirtualMemoryTable[Index].VirtualBase  = VirtualMemoryTable[Index].PhysicalBase;
-  VirtualMemoryTable[Index].Length       = 0x200000 - (RK3588_CPPC_PCC_BASE + EFI_PAGE_SIZE);
+  VirtualMemoryTable[Index].Length       = FixedPcdGet64 (PcdRkFvbRuntimeStoreBase) - VirtualMemoryTable[Index].PhysicalBase;
   VirtualMemoryTable[Index].Attributes   = ARM_MEMORY_REGION_ATTRIBUTE_UNCACHED_UNBUFFERED;
   VirtualMemoryInfo[Index].Type          = RK3588_MEM_UNMAPPED_REGION;
   VirtualMemoryInfo[Index++].Name        = L"TF-A Shared Memory";
+
+  //
+  // Variables an OS changed, for the next start (RkFvbDxe/FvbRecord.h).  The
+  // boot chain leaves this memory alone, and it keeps its contents over a
+  // restart: Linux has its ramoops log here.
+  //
+  VirtualMemoryTable[Index].PhysicalBase = FixedPcdGet64 (PcdRkFvbRuntimeStoreBase);
+  VirtualMemoryTable[Index].VirtualBase  = VirtualMemoryTable[Index].PhysicalBase;
+  VirtualMemoryTable[Index].Length       = FixedPcdGet32 (PcdRkFvbRuntimeStoreSize);
+  VirtualMemoryTable[Index].Attributes   = ARM_MEMORY_REGION_ATTRIBUTE_WRITE_BACK;
+  VirtualMemoryInfo[Index].Type          = RK3588_MEM_RUNTIME_REGION;
+  VirtualMemoryInfo[Index++].Name        = L"Variables over a restart";
+
+  // The rest, up to U-Boot's ATAGs at its end
+  VirtualMemoryTable[Index].PhysicalBase = FixedPcdGet64 (PcdRkFvbRuntimeStoreBase) + FixedPcdGet32 (PcdRkFvbRuntimeStoreSize);
+  VirtualMemoryTable[Index].VirtualBase  = VirtualMemoryTable[Index].PhysicalBase;
+  VirtualMemoryTable[Index].Length       = 0x200000 - VirtualMemoryTable[Index].PhysicalBase;
+  VirtualMemoryTable[Index].Attributes   = ARM_MEMORY_REGION_ATTRIBUTE_UNCACHED_UNBUFFERED;
+  VirtualMemoryInfo[Index].Type          = RK3588_MEM_UNMAPPED_REGION;
+  VirtualMemoryInfo[Index++].Name        = L"ATAGs";
 
   // Firmware Volume
   VirtualMemoryTable[Index].PhysicalBase = FixedPcdGet64 (PcdFvBaseAddress);

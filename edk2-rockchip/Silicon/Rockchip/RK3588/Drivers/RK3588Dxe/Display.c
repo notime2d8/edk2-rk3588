@@ -91,7 +91,11 @@ InitializeDisplayVariables (
                              &Size,
                              &ModePreset
                              ) : EFI_NOT_FOUND;
-    if (EFI_ERROR (Status)) {
+    //
+    // GetVariable sets Size to the saved variable's: one of another size is no mode.
+    //
+    if (EFI_ERROR (Status) || (Size != sizeof (ModePreset))) {
+      Size   = sizeof (ModePreset);
       Status = PcdSetPtrS (PcdDisplayModePreset, &Size, PcdData);
       ASSERT_EFI_ERROR (Status);
     }
@@ -117,7 +121,11 @@ InitializeDisplayVariables (
                              &Size,
                              &ModeCustom
                              ) : EFI_NOT_FOUND;
-    if (EFI_ERROR (Status)) {
+    //
+    // GetVariable sets Size to the saved variable's: one of another size is no mode.
+    //
+    if (EFI_ERROR (Status) || (Size != sizeof (ModeCustom))) {
+      Size   = sizeof (ModeCustom);
       Status = PcdSetPtrS (PcdDisplayModeCustom, &Size, PcdData);
       ASSERT_EFI_ERROR (Status);
     }

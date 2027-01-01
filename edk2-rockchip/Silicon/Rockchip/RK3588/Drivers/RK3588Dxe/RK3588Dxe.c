@@ -39,6 +39,8 @@
 #include "PciExpress30.h"
 #include "ConfigTable.h"
 #include "FanControl.h"
+#include "HeaderGpio.h"
+#include "PowerOffWait.h"
 #include "Tsadc.h"
 #include "UsbDpPhy.h"
 #include "DebugSerialPort.h"
@@ -47,6 +49,7 @@
 #include "HdmiRx.h"
 #include "Npu.h"
 #include "Vdec.h"
+#include "Venc.h"
 #include "UsbDebugMonitor.h"
 
 extern UINT8  RK3588DxeHiiBin[];
@@ -332,15 +335,18 @@ SetupVariables (
 {
   SetupCpuPerfVariables ();
   SetupCpuDvfsVariables ();
+  SetupSleepVariables ();
   SetupComboPhyVariables ();
   SetupPcie30Variables ();
   SetupConfigTableVariables ();
   SetupCoolingFanVariables ();
+  SetupHeaderGpioVariables ();
   SetupUsbDpPhyVariables ();
   SetupDebugSerialPortVariables ();
   SetupDisplayVariables ();
   SetupNpuVariables ();
   SetupVdecVariables ();
+  SetupVencVariables ();
   SetupDefaultBootOsVariables ();
   SetupNvStoreFlushVariables ();
 
@@ -388,6 +394,7 @@ ApplyVariables (
   ApplyPcie30Variables ();
   ApplyConfigTableVariables ();
   ApplyCoolingFanVariables ();
+  ApplyHeaderGpioVariables ();    // after the fan: they share a pin
   ApplyUsbDpPhyVariables ();
   ApplyDebugSerialPortVariables ();
   ApplyDisplayVariables ();
@@ -395,6 +402,64 @@ ApplyVariables (
   InstallConfigAppliedProtocol ();
 
   AfterApplyVariablesInit ();
+}
+
+//
+// CRU registers of the monitor outputs' sound, high half = write mask.
+//
+#define DA_CLKSEL(n)      (0xFD7C0300UL + (n) * 4)
+#define DA_GATE(n)        (0xFD7C0800UL + (n) * 4)
+#define DA_SOFTRST(n)     (0xFD7C0A00UL + (n) * 4)
+#define DA_SET(Reg, Mask, Val)  MmioWrite32 ((Reg), ((UINT32)(Mask) << 16) | (UINT32)(Val))
+
+/**
+  Sound clocks for DP0 and HDMI0, from AUPLL (786.432 MHz), whatever is
+  plugged in now: a monitor plugged in later then has sound too.  Clocks
+  only; the OS display driver sets the two controllers up.
+
+  DP0:   spdif_tx2 at 512 fs = 24.576 MHz = AUPLL / 32, no fraction (the
+         vendor boards' dp0_sound mclk-fs; the controller samples the SPDIF
+         signal with the same clock).  CLKSEL_CON122 [8] source, [7:3]
+         divider - 1; CLKSEL_CON124 [1:0] = 0 that clock; GATE_CON57 bits 2
+         hclk, 3 source, 5 mclk_spdif2_dp0, 6 mclk_spdif2.  \_SB.SPD2._STA
+         and maliwddm (MwR88DpAudClocked) test these values.
+  HDMI0: i2s5_8ch at 256 fs = 12.288 MHz = AUPLL / 64 through the fraction,
+         the values DwHdmiQpAudio.c writes for a monitor there at power-on.
+**/
+STATIC
+VOID
+RK3588SetupDisplayAudio (
+  IN VOID
+  )
+{
+  if (!FixedPcdGetBool (PcdDp0AudioSupported)) {
+    return;
+  }
+
+  DA_SET (DA_CLKSEL (122), 0x1F8, BIT8 | (31 << 3));
+  DA_SET (DA_CLKSEL (124), 0x3, 0);
+  DA_SET (DA_GATE (57), BIT2 | BIT3 | BIT5 | BIT6, 0);
+
+  if (FixedPcdGetBool (PcdHdmiAudioPreset)) {
+    DA_SET (DA_CLKSEL (140), BIT10 | (0x1F << 5), BIT10);
+    MmioWrite32 (DA_CLKSEL (141), (1U << 16) | 64);
+    DA_SET (DA_CLKSEL (142), 0x3, 1);
+    DA_SET (DA_GATE (62), BIT6 | BIT7 | BIT8 | BIT12, 0);
+    DA_SET (DA_SOFTRST (62), BIT8 | BIT12, 0);
+  }
+
+  DEBUG ((
+    DEBUG_INFO,
+    "DisplayAudio: AUPLL mode 0x%x, CLKSEL122 0x%x 124 0x%x 140 0x%x 141 0x%x 142 0x%x, GATE57 0x%x 62 0x%x\n",
+    (MmioRead32 (0xFD7C0280) >> 6) & 0x3,
+    MmioRead32 (DA_CLKSEL (122)),
+    MmioRead32 (DA_CLKSEL (124)),
+    MmioRead32 (DA_CLKSEL (140)),
+    MmioRead32 (DA_CLKSEL (141)),
+    MmioRead32 (DA_CLKSEL (142)),
+    MmioRead32 (DA_GATE (57)),
+    MmioRead32 (DA_GATE (62))
+    ));
 }
 
 STATIC
@@ -405,6 +470,8 @@ RK3588SetupAudio (
 {
   // Source PLL, ACPI expects this exact rate.
   HAL_CRU_ClkSetFreq (PLL_AUPLL, 786432000);
+
+  RK3588SetupDisplayAudio ();
 
   // Warning: Only enable I2S if present.
   // E.g. Enabling I2S1 on OPI5+ causes PCIe devices to disappear
@@ -419,6 +486,13 @@ RK3588SetupAudio (
 
     HAL_CRU_ClkSetMux (CLK_I2S0_8CH_TX_SRC, 0x1); // clk_aupll_mux
     HAL_CRU_ClkSetMux (MCLK_I2S0_8CH_TX, 0x1);    // clk_i2s0_8ch_tx_frac
+
+    // The codec's MCLK pin: i2s0_8ch_mclkout from mclk_i2s0_8ch_tx
+    // (CRU_CLKSEL_CON28[3:2]: 0 = TX, 1 = RX, 2 = 12 MHz) and its gate to the
+    // pin open (SYS_GRF_SOC_CON6[0] = 0). On 12 MHz the codec converts at
+    // 46875 Hz while LRCK runs at 48000, which damages sound both ways.
+    MmioWrite32 (0xFD7C0370, 0x000C0000);
+    MmioWrite32 (0xFD58C318, 0x00010000);
   }
 
   if (FixedPcdGetBool (PcdI2S1Supported)) {
@@ -435,12 +509,59 @@ RK3588SetupAudio (
   }
 }
 
+/**
+  The buses' start clocks, those of Linux (rk3588s.dtsi, assigned-clock-rates
+  of the cru node): no OS driver sets them under ACPI.  Source and divider of
+  a clock change in one write.  From CPLL (1500 MHz), GPLL (1188 MHz) / 3 and
+  their divided clocks.  Clocks with a rate in an ACPI table (I2C, SPI, UART,
+  SARADC, I2S) do not come from these.
+**/
+#define START_CRU_CLKSEL(n)   (0xFD7C0300UL + (n) * 4)
+#define START_PMU_CLKSEL(n)   (0xFD7F0300UL + (n) * 4)
+#define START_SET(Reg, Mask, Val)  MmioWrite32 ((Reg), ((UINT32)(Mask) << 16) | (UINT32)(Val))
+
+STATIC
+VOID
+RK3588SetupStartClocks (
+  IN VOID
+  )
+{
+  if (HAL_CRU_ClkGetFreq (PLL_CPLL) != 1500000000) {
+    DEBUG ((DEBUG_WARN, "StartClocks: CPLL is not at 1500 MHz, bus clocks left alone\n"));
+    return;
+  }
+
+  // clk_150m_src: [5] CPLL, [4:0] / 10 = 150 MHz.  USB, PCIe and HDMI registers.
+  START_SET (START_CRU_CLKSEL (1), 0x3F, BIT5 | (10 - 1));
+
+  // aclk_bus_root: [5] CPLL, [4:0] / 4 = 375 MHz.  Interrupt controller, DMA.
+  START_SET (START_CRU_CLKSEL (38), 0x3F, BIT5 | (4 - 1));
+
+  // pclk_center_root: [7:6] clk_100m_src.  DDR monitor, watchdog registers.
+  START_SET (START_CRU_CLKSEL (165), 0xC0, 1 << 6);
+
+  // pclk_pmu1_root: [9:8] clk_pmu1_100m_src = 99 MHz.  GPIO0, I2C0 registers.
+  // hclk_pmu_cm0_root: [11:10] clk_pmu1_200m_src = 198 MHz.
+  START_SET (START_PMU_CLKSEL (1), 0xF00, (0 << 8) | (1 << 10));
+
+  DEBUG ((
+    DEBUG_INFO,
+    "StartClocks: CLKSEL1 0x%x 38 0x%x 165 0x%x, PMU CLKSEL1 0x%x\n",
+    MmioRead32 (START_CRU_CLKSEL (1)),
+    MmioRead32 (START_CRU_CLKSEL (38)),
+    MmioRead32 (START_CRU_CLKSEL (165)),
+    MmioRead32 (START_PMU_CLKSEL (1))
+    ));
+}
+
 EFI_STATUS
 RK3588InitPeripherals (
   IN VOID
   )
 {
   DEBUG ((DEBUG_INIT, "RK3588InitPeripherals: Entry\n"));
+
+  RK3588SetupStartClocks ();
 
   RK3588SetupAudio ();
 
@@ -546,6 +667,8 @@ OnEfiVariableWriteArchRegistrationEvent (
 
   ApplyVariables ();
 
+  PowerOffWaitLog ();
+
   UsbDebugInit ();
 
   Status = InstallHiiPages ();
@@ -595,6 +718,11 @@ RK3588NotifyReadyToBoot (
   //
   VdecPowerOn ();
 
+  //
+  // The video encoder, likewise (Venc.c).
+  //
+  VencPowerOn ();
+
   gBS->CloseEvent (Event);
 }
 
@@ -608,6 +736,11 @@ RK3588EntryPoint (
   EFI_STATUS  Status;
   VOID        *EfiVariableArchRegistrationEvent;
   EFI_EVENT   Event;
+
+  //
+  // First of all: after a power off, stay dark until a key is pressed.
+  //
+  PowerOffWait ();
 
   PlatformEarlyInit ();
 

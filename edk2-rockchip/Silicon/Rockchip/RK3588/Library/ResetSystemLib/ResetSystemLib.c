@@ -81,22 +81,16 @@ ResetWarm (
   ARM_MONITOR_ARGS  Args;
 
   Args.Arg0 = ARM_SMC_ID_PSCI_SYSTEM_RESET2_AARCH64;
-
-  // Is SYSTEM_RESET2 supported?
+  Args.Arg1 = 0;                  // the architectural warm reset
+  Args.Arg2 = 0;
   ArmMonitorCall (&Args);
-  if (Args.Arg0 == ARM_SMC_PSCI_RET_SUCCESS) {
-    // Send PSCI SYSTEM_RESET2 command
-    Args.Arg0 = ARM_SMC_ID_PSCI_SYSTEM_RESET2_AARCH64;
 
-    ArmMonitorCall (&Args);
-  } else {
-    // Map a warm reset into a cold reset
-    DEBUG ((
-      DEBUG_INFO,
-      "Warm reboot not supported by platform, issuing cold reboot\n"
-      ));
-    ResetCold ();
-  }
+  // It only comes back when TF-A has none.
+  DEBUG ((
+    DEBUG_INFO,
+    "Warm reboot not supported by platform, issuing cold reboot\n"
+    ));
+  ResetCold ();
 }
 
 /**
@@ -145,7 +139,7 @@ ResetPlatformSpecific (
 
   ResetSubtype = GetResetPlatformSpecificGuid (DataSize, ResetData);
 
-  if (CompareGuid (ResetSubtype, &gRockchipResetTypeMaskromGuid)) {
+  if ((ResetSubtype != NULL) && CompareGuid (ResetSubtype, &gRockchipResetTypeMaskromGuid)) {
     MmioWrite32 (ROCKCHIP_BOOT_MODE_REG, BOOT_BROM_DOWNLOAD);
   } else {
     goto Exit;

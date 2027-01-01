@@ -50,6 +50,8 @@
 [FixedPcd]
   gArmTokenSpaceGuid.PcdFvBaseAddress
   gArmTokenSpaceGuid.PcdFvSize
+  gRockchipTokenSpaceGuid.PcdRkFvbRuntimeStoreBase
+  gRockchipTokenSpaceGuid.PcdRkFvbRuntimeStoreSize
   gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase
   gArmTokenSpaceGuid.PcdGicDistributorBase
   gArmTokenSpaceGuid.PcdGicRedistributorsBase

@@ -211,7 +211,52 @@ formset
 
     efivarstore UINT8,
       attribute = EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS | EFI_VARIABLE_NON_VOLATILE,
-      name  = AcpiCpuDvfs,
+      name  = AcpiVenc,
+      guid  = RK3588DXE_FORMSET_GUID;
+
+    efivarstore UINT8,
+      attribute = EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS | EFI_VARIABLE_NON_VOLATILE,
+      name  = AcpiCpuDvfsOn,
+      guid  = RK3588DXE_FORMSET_GUID;
+
+    efivarstore UINT8,
+      attribute = EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS | EFI_VARIABLE_NON_VOLATILE,
+      name  = AcpiS0Idle,
+      guid  = RK3588DXE_FORMSET_GUID;
+
+    efivarstore UINT8,
+      attribute = EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS | EFI_VARIABLE_NON_VOLATILE,
+      name  = AcpiCpuIdle,
+      guid  = RK3588DXE_FORMSET_GUID;
+
+    efivarstore UINT8,
+      attribute = EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS | EFI_VARIABLE_NON_VOLATILE,
+      name  = AcpiHeaderGpio,
+      guid  = RK3588DXE_FORMSET_GUID;
+
+    efivarstore UINT8,
+      attribute = EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS | EFI_VARIABLE_NON_VOLATILE,
+      name  = AcpiHeaderI2c1,
+      guid  = RK3588DXE_FORMSET_GUID;
+
+    efivarstore UINT8,
+      attribute = EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS | EFI_VARIABLE_NON_VOLATILE,
+      name  = AcpiHeaderI2c2,
+      guid  = RK3588DXE_FORMSET_GUID;
+
+    efivarstore UINT8,
+      attribute = EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS | EFI_VARIABLE_NON_VOLATILE,
+      name  = AcpiHeaderUart,
+      guid  = RK3588DXE_FORMSET_GUID;
+
+    efivarstore UINT8,
+      attribute = EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS | EFI_VARIABLE_NON_VOLATILE,
+      name  = AcpiHeaderSpi,
+      guid  = RK3588DXE_FORMSET_GUID;
+
+    efivarstore UINT8,
+      attribute = EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS | EFI_VARIABLE_NON_VOLATILE,
+      name  = AcpiHeaderPwm,
       guid  = RK3588DXE_FORMSET_GUID;
 
     efivarstore UINT8,
@@ -840,6 +885,7 @@ formset
           default     = FixedPcdGet8 (PcdUsbcDpDefault),
           option text = STRING_TOKEN(STR_DISABLED), value = 0, flags = 0;
           option text = STRING_TOKEN(STR_ENABLED),  value = 1, flags = 0;
+          option text = STRING_TOKEN(STR_USBC_DP_BOOT_ONLY), value = 2, flags = 0;
         endoneof;
 #endif
     endform;
@@ -923,8 +969,19 @@ formset
           endoneof;
 #endif
 
+#if FixedPcdGetBool (PcdAcpiVencSupported)
+          oneof varid = AcpiVenc,
+            prompt      = STRING_TOKEN(STR_ACPI_VENC_PROMPT),
+            help        = STRING_TOKEN(STR_ACPI_VENC_HELP),
+            flags       = NUMERIC_SIZE_1 | INTERACTIVE | RESET_REQUIRED,
+            default     = FixedPcdGet8 (PcdAcpiVencDefault),
+            option text = STRING_TOKEN(STR_DISABLED), value = 0, flags = 0;
+            option text = STRING_TOKEN(STR_ENABLED),  value = 1, flags = 0;
+          endoneof;
+#endif
+
 #if FixedPcdGetBool (PcdAcpiCpuDvfsSupported)
-          oneof varid = AcpiCpuDvfs,
+          oneof varid = AcpiCpuDvfsOn,
             prompt      = STRING_TOKEN(STR_ACPI_CPU_DVFS_PROMPT),
             help        = STRING_TOKEN(STR_ACPI_CPU_DVFS_HELP),
             flags       = NUMERIC_SIZE_1 | INTERACTIVE | RESET_REQUIRED,
@@ -932,6 +989,102 @@ formset
             option text = STRING_TOKEN(STR_DISABLED), value = 0, flags = 0;
             option text = STRING_TOKEN(STR_ENABLED),  value = 1, flags = 0;
           endoneof;
+#endif
+
+#if FixedPcdGetBool (PcdAcpiSleepSupported)
+          oneof varid = AcpiS0Idle,
+            prompt      = STRING_TOKEN(STR_ACPI_S0_IDLE_PROMPT),
+            help        = STRING_TOKEN(STR_ACPI_S0_IDLE_HELP),
+            flags       = NUMERIC_SIZE_1 | INTERACTIVE | RESET_REQUIRED,
+            default     = FixedPcdGet8 (PcdAcpiS0LowPowerIdleDefault),
+            option text = STRING_TOKEN(STR_DISABLED), value = 0, flags = 0;
+            option text = STRING_TOKEN(STR_ENABLED),  value = 1, flags = 0;
+          endoneof;
+
+          oneof varid = AcpiCpuIdle,
+            prompt      = STRING_TOKEN(STR_ACPI_CPU_IDLE_PROMPT),
+            help        = STRING_TOKEN(STR_ACPI_CPU_IDLE_HELP),
+            flags       = NUMERIC_SIZE_1 | INTERACTIVE | RESET_REQUIRED,
+            default     = FixedPcdGet8 (PcdAcpiCpuIdleStatesDefault),
+            option text = STRING_TOKEN(STR_ACPI_CPU_IDLE_WFI), value = 0, flags = 0;
+            option text = STRING_TOKEN(STR_ACPI_CPU_IDLE_CORE), value = 1, flags = 0;
+          endoneof;
+#endif
+
+#if FixedPcdGetBool (PcdAcpiHeaderGpioSupported)
+// The ODROID-M2's header has SPI0, the Indiedroid Nova's SPI1.
+#if FixedPcdGet8 (PcdHeaderSpi) == 0
+#define HEADER_GPIO_HELP   STRING_TOKEN(STR_ACPI_HEADER_M2_GPIO_HELP)
+#define HEADER_I2C_HELP    STRING_TOKEN(STR_ACPI_HEADER_M2_I2C_HELP)
+#define HEADER_UART_HELP   STRING_TOKEN(STR_ACPI_HEADER_M2_UART_HELP)
+#define HEADER_SPI_PROMPT  STRING_TOKEN(STR_ACPI_HEADER_M2_SPI_PROMPT)
+#define HEADER_SPI_HELP    STRING_TOKEN(STR_ACPI_HEADER_M2_SPI_HELP)
+#define HEADER_PWM_PROMPT  STRING_TOKEN(STR_ACPI_HEADER_M2_PWM_PROMPT)
+#define HEADER_PWM_HELP    STRING_TOKEN(STR_ACPI_HEADER_M2_PWM_HELP)
+#else
+#define HEADER_GPIO_HELP   STRING_TOKEN(STR_ACPI_HEADER_GPIO_HELP)
+#define HEADER_I2C_HELP    STRING_TOKEN(STR_ACPI_HEADER_I2C_HELP)
+#define HEADER_UART_HELP   STRING_TOKEN(STR_ACPI_HEADER_UART_HELP)
+#define HEADER_SPI_PROMPT  STRING_TOKEN(STR_ACPI_HEADER_SPI_PROMPT)
+#define HEADER_SPI_HELP    STRING_TOKEN(STR_ACPI_HEADER_SPI_HELP)
+#define HEADER_PWM_PROMPT  STRING_TOKEN(STR_ACPI_HEADER_PWM_PROMPT)
+#define HEADER_PWM_HELP    STRING_TOKEN(STR_ACPI_HEADER_PWM_HELP)
+#endif
+          oneof varid = AcpiHeaderGpio,
+            prompt      = STRING_TOKEN(STR_ACPI_HEADER_GPIO_PROMPT),
+            help        = HEADER_GPIO_HELP,
+            flags       = NUMERIC_SIZE_1 | INTERACTIVE | RESET_REQUIRED,
+            default     = FixedPcdGet8 (PcdAcpiHeaderGpioDefault),
+            option text = STRING_TOKEN(STR_DISABLED), value = 0, flags = 0;
+            option text = STRING_TOKEN(STR_ENABLED),  value = 1, flags = 0;
+          endoneof;
+
+          grayoutif ideqval AcpiHeaderGpio == 0;
+          oneof varid = AcpiHeaderI2c1,
+            prompt      = STRING_TOKEN(STR_ACPI_HEADER_I2C1_PROMPT),
+            help        = HEADER_I2C_HELP,
+            flags       = NUMERIC_SIZE_1 | INTERACTIVE | RESET_REQUIRED,
+            default     = FixedPcdGet8 (PcdAcpiHeaderI2c1Default),
+            option text = STRING_TOKEN(STR_ACPI_HEADER_I2C_GPIO), value = 0, flags = 0;
+            option text = STRING_TOKEN(STR_ACPI_HEADER_I2C_BUS),  value = 1, flags = 0;
+          endoneof;
+
+          oneof varid = AcpiHeaderI2c2,
+            prompt      = STRING_TOKEN(STR_ACPI_HEADER_I2C2_PROMPT),
+            help        = HEADER_I2C_HELP,
+            flags       = NUMERIC_SIZE_1 | INTERACTIVE | RESET_REQUIRED,
+            default     = FixedPcdGet8 (PcdAcpiHeaderI2c2Default),
+            option text = STRING_TOKEN(STR_ACPI_HEADER_I2C_GPIO), value = 0, flags = 0;
+            option text = STRING_TOKEN(STR_ACPI_HEADER_I2C_BUS),  value = 1, flags = 0;
+          endoneof;
+
+          oneof varid = AcpiHeaderUart,
+            prompt      = STRING_TOKEN(STR_ACPI_HEADER_UART_PROMPT),
+            help        = HEADER_UART_HELP,
+            flags       = NUMERIC_SIZE_1 | INTERACTIVE | RESET_REQUIRED,
+            default     = FixedPcdGet8 (PcdAcpiHeaderUartDefault),
+            option text = STRING_TOKEN(STR_ACPI_HEADER_I2C_GPIO), value = 0, flags = 0;
+            option text = STRING_TOKEN(STR_ACPI_HEADER_UART_PORT), value = 1, flags = 0;
+          endoneof;
+
+          oneof varid = AcpiHeaderSpi,
+            prompt      = HEADER_SPI_PROMPT,
+            help        = HEADER_SPI_HELP,
+            flags       = NUMERIC_SIZE_1 | INTERACTIVE | RESET_REQUIRED,
+            default     = FixedPcdGet8 (PcdAcpiHeaderSpiDefault),
+            option text = STRING_TOKEN(STR_ACPI_HEADER_I2C_GPIO), value = 0, flags = 0;
+            option text = STRING_TOKEN(STR_ACPI_HEADER_SPI_BUS), value = 1, flags = 0;
+          endoneof;
+
+          oneof varid = AcpiHeaderPwm,
+            prompt      = HEADER_PWM_PROMPT,
+            help        = HEADER_PWM_HELP,
+            flags       = NUMERIC_SIZE_1 | INTERACTIVE | RESET_REQUIRED,
+            default     = FixedPcdGet8 (PcdAcpiHeaderPwmDefault),
+            option text = STRING_TOKEN(STR_ACPI_HEADER_I2C_GPIO), value = 0, flags = 0;
+            option text = STRING_TOKEN(STR_ACPI_HEADER_PWM_BOTH), value = 1, flags = 0;
+          endoneof;
+          endif;
 #endif
         endif;
 

@@ -16,12 +16,14 @@
  *  1. The rail, vdd_npu_s0: an RK8602 on I2C1 at 0x42 on the TaishanPi 4M
  *     (as on the ROCK 5B), driven through Rk860xRegulatorDxe; the board
  *     lists it in PcdRk860xRegulator* with the tag SCMI_CLK_NPU.  Set to
- *     800 mV, inside the 550-950 mV the device tree allows, and switched on
- *     if it is off.  Refused unless the regulator reads back a voltage
- *     inside that range first; every write is read back.  Rockchip's RK3588
+ *     850 mV, which Rockchip's table asks for 1000 MHz (TF-A's
+ *     rk3588_perf.c offers that to the OS), and switched on if it is off;
+ *     800 mV on the parts that are not made for it (RK3588J, RK3588M, "B")
+ *     or if 850 does not read back.  Refused unless the regulator reads
+ *     back a voltage inside that range first; every write is read back.  Rockchip's RK3588
  *     NPU OPP table (vendor rk3588s.dtsi npu_opp_table) asks at most 750 mV
- *     at 800 MHz and 700 mV at 700 MHz for the slowest bin, so 800 mV at the
- *     clock below leaves 50 mV or more.  The RK3576 NPU work measured wrong
+ *     at 800 MHz and 700 mV at 700 MHz for the slowest bin, so either
+ *     voltage leaves 50 mV or more at the clock below.  The RK3576 NPU work measured wrong
  *     results at its table's voltage (750 mV, 786 MHz) and none 50 mV higher.
  *
  *  2. The clock, clk_npu_dsu0 (clk-rk3588.c "npu"): CLKSEL_CON(73) [9:7] mux
@@ -77,7 +79,10 @@
 #include <Library/BaseLib.h>
 #include <Library/CruLib.h>
 #include <Library/DebugLib.h>
+#include <Library/ArmSmcLib.h>
+#include <Library/BaseMemoryLib.h>
 #include <Library/IoLib.h>
+#include <Library/OtpLib.h>
 #include <Library/PcdLib.h>
 #include <Library/TimerLib.h>
 #include <Library/UefiBootServicesTableLib.h>
@@ -86,6 +91,7 @@
 #include <Protocol/ArmScmiClockProtocol.h>
 #include <Protocol/I2c.h>
 #include <Protocol/Rk860xRegulator.h>
+#include <RK3588Perf.h>
 #include <Soc.h>
 #include <VarStoreData.h>
 
@@ -125,8 +131,7 @@
 #define NPU_PC_VERSION_NUM  0x0004
 #define RK_MMU_STATUS       0x04
 
-/* vdd_npu_s0: 800 mV, inside the device tree's 550-950 mV. */
-#define NPU_RAIL_UV         800000U
+/* vdd_npu_s0: the range the device tree allows. */
 #define NPU_RAIL_MIN_UV     550000U
 #define NPU_RAIL_MAX_UV     950000U
 
@@ -196,14 +201,73 @@ SetupNpuVariables (
 }
 
 /*
- * vdd_npu_s0 to 800 mV and on.  Refuses, and the caller then powers
+ * RK3588J, RK3588M (the letter in the specification serial number, 1 = A)
+ * and the "B" parts have no 1000 MHz in Rockchip's NPU table. Anything else
+ * than no letter or the S of RK3588S is not taken for a full-speed part.
+ */
+STATIC
+BOOLEAN
+NpuIsFullSpeedPart (
+  VOID
+  )
+{
+  UINT8  Letter = 0xFF;
+  UINT8  Bin    = 0xFF;
+
+  OtpRead (0x06, 1, &Letter);
+  OtpRead (0x22, 1, &Bin);
+  DEBUG ((DEBUG_ERROR, "RK3588Dxe: NPU: chip letter 0x%02x, bin 0x%02x\n", Letter, Bin));
+  Letter &= 0x1F;
+  return ((Letter == 0) || (Letter == 'S' - 'A' + 1)) && ((Bin >> 4) != 3);
+}
+
+STATIC
+BOOLEAN
+NpuSetRail (
+  IN RK860X_REGULATOR_PROTOCOL  *Reg,
+  IN UINT32                     Target
+  )
+{
+  UINT32  Uv;
+
+  return !EFI_ERROR (Reg->GetVoltage (Reg, &Uv, FALSE)) &&
+         ((Uv == Target) ||
+          (!EFI_ERROR (Reg->SetVoltage (Reg, Target, FALSE)) &&
+           !EFI_ERROR (Reg->GetVoltage (Reg, &Uv, FALSE)) &&
+           (Uv == Target)));
+}
+
+/* Tells BL31 when the supply is not what AcpiPlatformDxe told it. */
+STATIC
+VOID
+NpuLimitSpeed (
+  IN UINT32  RailUv
+  )
+{
+  ARM_SMC_ARGS  Args;
+
+  if (RailUv >= RK3588_PERF_NPU_UV) {
+    return;
+  }
+
+  ZeroMem (&Args, sizeof (Args));
+  Args.Arg0 = RK_SIP_PERF_ENABLE;
+  Args.Arg1 = MAX_UINT32;
+  Args.Arg2 = MAX_UINT32;
+  Args.Arg3 = MAX_UINT32;
+  Args.Arg4 = RailUv;
+  ArmCallSmc (&Args);
+}
+
+/*
+ * vdd_npu_s0 to 850 or 800 mV and on.  Refuses, and the caller then powers
  * nothing, unless exactly the expected regulator answers with a voltage
  * inside the device tree's range.
  */
 STATIC
 BOOLEAN
 NpuRailOn (
-  VOID
+  OUT UINT32  *RailUv
   )
 {
   EFI_STATUS                 Status;
@@ -213,6 +277,7 @@ NpuRailOn (
   RK860X_REGULATOR_PROTOCOL  *Reg;
   RK860X_REGULATOR_PROTOCOL  *Found;
   UINT32                     Uv;
+  UINT32                     Target;
   BOOLEAN                    Enabled;
 
   Status = gBS->LocateHandleBuffer (ByProtocol, &gRk860xRegulatorProtocolGuid, NULL, &Count, &Handles);
@@ -257,7 +322,7 @@ NpuRailOn (
   /*
    * A rail that is on at a voltage outside the device tree's range is not
    * ours to change. A rail that is off can be at anything; nothing sees
-   * that voltage until it is switched on, and the 800 mV written below
+   * that voltage until it is switched on, and the voltage written below
    * must read back before it is.
    *
    * "On" is BUCK_EN (bit 7) of VSEL0_A, the enable register Linux's
@@ -272,12 +337,11 @@ NpuRailOn (
     return FALSE;
   }
 
-  if (Uv != NPU_RAIL_UV) {
-    if (EFI_ERROR (Reg->SetVoltage (Reg, NPU_RAIL_UV, FALSE)) ||
-        EFI_ERROR (Reg->GetVoltage (Reg, &Uv, FALSE)) ||
-        (Uv != NPU_RAIL_UV))
-    {
-      DEBUG ((DEBUG_ERROR, "RK3588Dxe: NPU: vdd_npu_s0 did not take 800 mV (reads %u uV)\n", Uv));
+  Target = NpuIsFullSpeedPart () ? RK3588_PERF_NPU_UV : RK3588_PERF_NPU_SAFE_UV;
+  if (!NpuSetRail (Reg, Target)) {
+    Target = RK3588_PERF_NPU_SAFE_UV;
+    if (!NpuSetRail (Reg, Target)) {
+      DEBUG ((DEBUG_ERROR, "RK3588Dxe: NPU: vdd_npu_s0 did not take 800 mV\n"));
       return FALSE;
     }
   }
@@ -298,7 +362,8 @@ NpuRailOn (
    */
   MicroSecondDelay (1000);
 
-  DEBUG ((DEBUG_ERROR, "RK3588Dxe: NPU: vdd_npu_s0 %u uV, on\n", Uv));
+  DEBUG ((DEBUG_ERROR, "RK3588Dxe: NPU: vdd_npu_s0 %u uV, on\n", Target));
+  *RailUv = Target;
   return TRUE;
 }
 
@@ -520,7 +585,8 @@ NpuPowerOn (
   VOID
   )
 {
-  UINTN  Index;
+  UINTN   Index;
+  UINT32  RailUv;
 
   if (!FixedPcdGetBool (PcdAcpiNpuSupported) || (PcdGet8 (PcdAcpiNpu) == 0) ||
       ((PcdGet32 (PcdConfigTableMode) & CONFIG_TABLE_MODE_ACPI) == 0))
@@ -529,10 +595,14 @@ NpuPowerOn (
   }
 
   /* 1. The rail.  Nothing else is touched unless it is confirmed. */
-  if (!NpuRailOn ()) {
+  RailUv = 0;
+  if (!NpuRailOn (&RailUv)) {
+    NpuLimitSpeed (0);
     DEBUG ((DEBUG_ERROR, "RK3588Dxe: NPU: rail not confirmed, NPU left off\n"));
     return;
   }
+
+  NpuLimitSpeed (RailUv);
 
   /* 2. Clock: the rate first, then the gates. */
   NpuSetClock ();

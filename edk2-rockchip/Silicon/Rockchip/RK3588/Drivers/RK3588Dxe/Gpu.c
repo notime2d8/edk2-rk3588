@@ -20,11 +20,14 @@
  *
  **/
 
+#include <Library/ArmSmcLib.h>
+#include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
 #include <Library/IoLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Protocol/ArmScmi.h>
 #include <Protocol/ArmScmiClockProtocol.h>
+#include <RK3588Perf.h>
 #include <Soc.h>
 
 #include "Gpu.h"
@@ -92,6 +95,26 @@ PollPmu (
   }
 
   return FALSE;
+}
+
+/* BL31's speed service, where AcpiPlatformDxe has given it the regulators. Its
+ * first call also measures how fast this chip is, for the GPU's voltages: here,
+ * where nothing uses the GPU yet, as the vendor kernel does at its start. */
+STATIC
+BOOLEAN
+GpuSetSpeed (
+  VOID
+  )
+{
+  ARM_SMC_ARGS  Args;
+
+  ZeroMem (&Args, sizeof (Args));
+  Args.Arg0 = RK_SIP_PERF_SET;
+  Args.Arg1 = 0;
+  Args.Arg2 = (UINTN)(GPU_CLK_RATE_HZ / 1000000);
+  ArmCallSmc (&Args);
+  DEBUG ((DEBUG_INFO, "GPU: BL31's speed service says 0x%lx\n", (UINT64)Args.Arg0));
+  return Args.Arg0 == 0;
 }
 
 STATIC
@@ -197,8 +220,10 @@ GpuPowerOn (
     ));
 
   //
-  // The TF-A SCMI GPU clock may program the PVTPLL in the GPU GRF, so set
-  // the rate only once the domain is up.
+  // Both ways use the PVTPLL in the GPU GRF, so set the rate only once the
+  // domain is up.
   //
-  GpuSetClockRate ();
+  if (!GpuSetSpeed ()) {
+    GpuSetClockRate ();
+  }
 }

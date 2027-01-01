@@ -24,7 +24,7 @@
 
 #define GRF_GPIO_DS_REG(Pin)    (((Pin) / 4) * 4)
 #define GRF_GPIO_DS_SHIFT(Pin)  (((Pin) % 4) * 4)
-#define GRF_GPIO_DS_MASK(Pin)   (0xFFU << (GRF_GPIO_DS_SHIFT (Pin) + 16))
+#define GRF_GPIO_DS_MASK(Pin)   (0xFU << (GRF_GPIO_DS_SHIFT (Pin) + 16))
 
 #define GRF_GPIO_IE_REG(Pin)    (((Pin) / 8) * 4)
 #define GRF_GPIO_IE_SHIFT(Pin)  (((Pin) % 8) * 2)
@@ -277,6 +277,7 @@ GpioPinSetPull (
   for (Idx = ARRAY_SIZE (mPullReg) - 1; Idx >= 0; Idx--) {
     if ((Group == mPullReg[Idx].Group) && (Pin >= mPullReg[Idx].Pin)) {
       Reg = mPullReg[Idx].Addr + GRF_GPIO_P_REG (Pin - mPullReg[Idx].Pin);
+      break;
     }
   }
 
@@ -302,6 +303,7 @@ GpioPinSetDrive (
   for (Idx = ARRAY_SIZE (mDsReg) - 1; Idx >= 0; Idx--) {
     if ((Group == mDsReg[Idx].Group) && (Pin >= mDsReg[Idx].Pin)) {
       Reg = mDsReg[Idx].Addr + GRF_GPIO_DS_REG (Pin - mDsReg[Idx].Pin);
+      break;
     }
   }
 
@@ -327,6 +329,7 @@ GpioPinSetInput (
   for (Idx = ARRAY_SIZE (mIEReg) - 1; Idx >= 0; Idx--) {
     if ((Group == mIEReg[Idx].Group) && (Pin >= mIEReg[Idx].Pin)) {
       Reg = mIEReg[Idx].Addr + GRF_GPIO_IE_REG (Pin - mIEReg[Idx].Pin);
+      break;
     }
   }
 

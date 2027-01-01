@@ -43,6 +43,12 @@ SetupCpuDvfsVariables (
   VOID
   );
 
+VOID
+EFIAPI
+SetupSleepVariables (
+  VOID
+  );
+
 #endif
 
 #endif // __RK3588DXE_CPU_PERF_H__
